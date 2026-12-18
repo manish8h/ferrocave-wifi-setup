@@ -14,6 +14,17 @@ WebServer server(80);
 DNSServer dnsServer;
 Preferences prefs;
 
+// FerroCave V3.1 - Device management
+const int BOOT_BUTTON_PIN = 0;
+const unsigned long SETUP_HOLD_MS = 5000;
+const unsigned long RESET_HOLD_MS = 15000;
+
+bool buttonPressed = false;
+bool setupAnnounced = false;
+bool resetAnnounced = false;
+unsigned long buttonPressedAt = 0;
+
+
 bool portalActive = false;
 bool connecting = false;
 bool restartPending = false;
@@ -84,7 +95,7 @@ Show password
 
 <div id="status">Ready</div>
 
-<footer>FerroCave Technologies | Wi-Fi Setup V2</footer>
+<footer>FerroCave Technologies | Wi-Fi Setup V3.1</footer>
 </div>
 
 <script>
@@ -366,7 +377,7 @@ void startPortal() {
     server.begin();
     portalActive = true;
 
-    Serial.println("FerroCave Setup V2 started!");
+    Serial.println("FerroCave Setup V3.1 started!");
     Serial.println("Setup IP: 192.168.4.1");
 }
 
@@ -422,21 +433,98 @@ void checkConnection() {
     }
 }
 
+bool consumeSetupRequest() {
+    if (!prefs.begin("fcwifi", false)) {
+        return false;
+    }
+
+    bool requested = prefs.getBool("forceSetup", false);
+
+    if (requested) {
+        prefs.remove("forceSetup");
+    }
+
+    prefs.end();
+    return requested;
+}
+
+void checkBootButton() {
+    if (digitalRead(BOOT_BUTTON_PIN) == LOW) {
+        if (!buttonPressed) {
+            buttonPressed = true;
+            buttonPressedAt = millis();
+            setupAnnounced = false;
+            resetAnnounced = false;
+
+            Serial.println("BOOT button pressed.");
+        }
+
+        unsigned long held = millis() - buttonPressedAt;
+
+        if (held >= SETUP_HOLD_MS && !setupAnnounced) {
+            setupAnnounced = true;
+            Serial.println("Release for Wi-Fi setup.");
+        }
+
+        if (held >= RESET_HOLD_MS && !resetAnnounced) {
+            resetAnnounced = true;
+            Serial.println("Release to reset Wi-Fi settings.");
+        }
+
+        return;
+    }
+
+    if (!buttonPressed) return;
+
+    unsigned long held = millis() - buttonPressedAt;
+    buttonPressed = false;
+
+    if (held < SETUP_HOLD_MS) return;
+
+    if (!prefs.begin("fcwifi", false)) {
+        Serial.println("Unable to open configuration storage.");
+        return;
+    }
+
+    bool success;
+
+    if (held >= RESET_HOLD_MS) {
+        success = prefs.clear();
+        Serial.println("Resetting provisioning settings.");
+    } else {
+        success = prefs.putBool("forceSetup", true) > 0;
+        Serial.println("Requesting Wi-Fi setup mode.");
+    }
+
+    prefs.end();
+
+    if (!success) {
+        Serial.println("Configuration update failed.");
+        return;
+    }
+
+    delay(300);
+    ESP.restart();
+}
+
 void setup() {
     Serial.begin(115200);
+    pinMode(BOOT_BUTTON_PIN, INPUT_PULLUP);
     delay(2000);
 
-    Serial.println("\nFerroCave Wi-Fi Setup V2");
+    Serial.println("\nFerroCave Wi-Fi Setup V3.1");
 
     WiFi.persistent(false);
     WiFi.setAutoReconnect(true);
 
-    if (!connectSavedWiFi()) {
+    if (consumeSetupRequest() || !connectSavedWiFi()) {
         startPortal();
     }
 }
 
 void loop() {
+    checkBootButton();
+
     if (portalActive) {
         dnsServer.processNextRequest();
         server.handleClient();
