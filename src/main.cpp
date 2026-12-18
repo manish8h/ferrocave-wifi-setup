@@ -1,0 +1,452 @@
+
+#include <Arduino.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <DNSServer.h>
+#include <Preferences.h>
+
+const char* AP_SSID = "FerroCave-Setup";
+const char* AP_PASSWORD = "FCsetup123";
+
+IPAddress apIP(192, 168, 4, 1);
+
+WebServer server(80);
+DNSServer dnsServer;
+Preferences prefs;
+
+bool portalActive = false;
+bool connecting = false;
+bool restartPending = false;
+
+unsigned long connectStarted = 0;
+unsigned long restartAt = 0;
+
+String pendingSSID;
+String pendingPassword;
+String pendingDevice;
+String connectionStatus = "idle";
+
+const char PAGE[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FerroCave Setup</title>
+<style>
+*{box-sizing:border-box}
+body{font-family:Arial,sans-serif;background:#eef2f5;padding:20px;color:#102638}
+.card{max-width:420px;margin:auto;background:white;padding:24px;border-radius:16px}
+h1{text-align:center;color:#0d9488;margin-bottom:5px}
+.subtitle{text-align:center;color:#64748b}
+label{display:block;margin-top:18px;font-weight:bold}
+input,select,button{width:100%;padding:12px;margin-top:8px;border-radius:8px;border:1px solid #cbd5e1;font-size:16px}
+button{background:#0d9488;color:white;border:0;cursor:pointer}
+.secondary{background:#e2e8f0;color:#102638}
+.check{display:flex;align-items:center;font-weight:normal}
+.check input{width:auto;margin-right:8px}
+#status{padding:12px;margin-top:15px;background:#f1f5f9;border-radius:8px;white-space:pre-wrap}
+footer{text-align:center;color:#64748b;font-size:12px;margin-top:24px}
+</style>
+</head>
+<body>
+<div class="card">
+<h1>FerroCave</h1>
+<p class="subtitle">Smart Device Configuration</p>
+
+<form id="config">
+
+<label>Available Wi-Fi Networks</label>
+<select id="networks">
+<option value="">Scanning...</option>
+</select>
+
+<button type="button" class="secondary" onclick="scan()">
+Refresh Networks
+</button>
+
+<label>Wi-Fi Network Name</label>
+<input id="ssid" name="ssid" required maxlength="32">
+
+<label>Wi-Fi Password</label>
+<input id="password" name="password" type="password" maxlength="64">
+
+<label class="check">
+<input type="checkbox" onchange="togglePassword(this)">
+Show password
+</label>
+
+<label>Device Name</label>
+<input name="device" value="FerroCave-DNS" required maxlength="32">
+
+<button id="save" type="submit">Save &amp; Connect</button>
+
+</form>
+
+<div id="status">Ready</div>
+
+<footer>FerroCave Technologies | Wi-Fi Setup V2</footer>
+</div>
+
+<script>
+const networks = document.getElementById('networks');
+const ssid = document.getElementById('ssid');
+const statusBox = document.getElementById('status');
+const saveButton = document.getElementById('save');
+
+networks.onchange = () => {
+    ssid.value = networks.value;
+};
+
+function togglePassword(el) {
+    document.getElementById('password').type =
+        el.checked ? 'text' : 'password';
+}
+
+async function scan() {
+    networks.replaceChildren(new Option('Scanning...', ''));
+    try {
+        const response = await fetch('/scan');
+        const data = await response.json();
+
+        if (data.scanning) {
+            setTimeout(scan, 1500);
+            return;
+        }
+
+        networks.replaceChildren(
+            new Option('Select a network', '')
+        );
+
+        data.networks.forEach(n => {
+            networks.add(new Option(
+                n.ssid + ' (' + n.rssi + ' dBm)' +
+                (n.secure ? ' - Secured' : ' - Open'),
+                n.ssid
+            ));
+        });
+    } catch(e) {
+        statusBox.textContent = 'Scan failed. Enter SSID manually.';
+    }
+}
+
+document.getElementById('config').onsubmit = async e => {
+    e.preventDefault();
+    saveButton.disabled = true;
+    statusBox.textContent = 'Connecting to Wi-Fi...';
+
+    try {
+        const response = await fetch('/save', {
+            method: 'POST',
+            body: new URLSearchParams(new FormData(e.target))
+        });
+
+        if (!response.ok) {
+            throw new Error(await response.text());
+        }
+
+        checkStatus();
+    } catch(e) {
+        statusBox.textContent = 'Error: ' + e.message;
+        saveButton.disabled = false;
+    }
+};
+
+async function checkStatus() {
+    try {
+        const response = await fetch('/status');
+        const data = await response.json();
+
+        if (data.status === 'connected') {
+            statusBox.textContent =
+                'Connected successfully!\nIP: ' + data.ip +
+                '\nDevice will restart shortly.';
+        } else if (data.status === 'failed') {
+            statusBox.textContent =
+                'Connection failed. Check your Wi-Fi details.';
+            saveButton.disabled = false;
+        } else {
+            setTimeout(checkStatus, 1500);
+        }
+    } catch(e) {
+        statusBox.textContent =
+            'Connection interrupted. Check the serial monitor.';
+        saveButton.disabled = false;
+    }
+}
+
+scan();
+</script>
+</body>
+</html>
+)rawliteral";
+
+String jsonEscape(const String& value) {
+    String result;
+
+    for (size_t i = 0; i < value.length(); i++) {
+        unsigned char c = value[i];
+
+        if (c == '"' || c == '\\') {
+            result += '\\';
+            result += (char)c;
+        } else if (c < 32) {
+            char buffer[7];
+            snprintf(buffer, sizeof(buffer), "\\u%04x", c);
+            result += buffer;
+        } else {
+            result += (char)c;
+        }
+    }
+
+    return result;
+}
+
+bool connectSavedWiFi() {
+    prefs.begin("fcwifi", true);
+
+    String ssid = prefs.getString("ssid", "");
+    String password = prefs.getString("password", "");
+
+    prefs.end();
+
+    if (ssid.isEmpty()) {
+        Serial.println("No saved Wi-Fi configuration.");
+        return false;
+    }
+
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(ssid.c_str(), password.c_str());
+
+    Serial.println("Connecting to saved Wi-Fi: " + ssid);
+
+    unsigned long started = millis();
+
+    while (WiFi.status() != WL_CONNECTED &&
+           millis() - started < 20000) {
+        delay(500);
+        Serial.print(".");
+    }
+
+    Serial.println();
+
+    if (WiFi.status() == WL_CONNECTED) {
+        Serial.println("Wi-Fi connected!");
+        Serial.print("IP address: ");
+        Serial.println(WiFi.localIP());
+        return true;
+    }
+
+    WiFi.disconnect();
+    Serial.println("Saved Wi-Fi connection failed.");
+    return false;
+}
+
+void handleScan() {
+    if (connecting || restartPending) {
+        server.send(409, "application/json",
+                    "{\"error\":\"Connection in progress\"}");
+        return;
+    }
+
+    int count = WiFi.scanComplete();
+
+    if (count == WIFI_SCAN_FAILED) {
+        WiFi.scanNetworks(true);
+        server.send(200, "application/json",
+                    "{\"scanning\":true}");
+        return;
+    }
+
+    if (count == WIFI_SCAN_RUNNING) {
+        server.send(200, "application/json",
+                    "{\"scanning\":true}");
+        return;
+    }
+
+    String json = "{\"scanning\":false,\"networks\":[";
+
+    for (int i = 0; i < count; i++) {
+        if (i > 0) json += ",";
+
+        json += "{\"ssid\":\"";
+        json += jsonEscape(WiFi.SSID(i));
+        json += "\",\"rssi\":";
+        json += String(WiFi.RSSI(i));
+        json += ",\"secure\":";
+        json += WiFi.encryptionType(i) == WIFI_AUTH_OPEN
+                ? "false" : "true";
+        json += "}";
+    }
+
+    json += "]}";
+
+    server.send(200, "application/json", json);
+    WiFi.scanDelete();
+}
+
+void handleSave() {
+    if (connecting || restartPending) {
+        server.send(409, "text/plain", "Connection in progress");
+        return;
+    }
+
+    pendingSSID = server.arg("ssid");
+    pendingPassword = server.arg("password");
+    pendingDevice = server.arg("device");
+
+    if (pendingSSID.isEmpty() ||
+        pendingSSID.length() > 32 ||
+        pendingPassword.length() > 64 ||
+        pendingDevice.isEmpty() ||
+        pendingDevice.length() > 32) {
+        server.send(400, "text/plain", "Invalid configuration");
+        return;
+    }
+
+    server.send(200, "text/plain", "Connecting");
+
+    WiFi.scanDelete();
+    WiFi.disconnect();
+
+    WiFi.begin(
+        pendingSSID.c_str(),
+        pendingPassword.c_str()
+    );
+
+    connecting = true;
+    connectStarted = millis();
+    connectionStatus = "connecting";
+
+    Serial.println("Testing Wi-Fi: " + pendingSSID);
+}
+
+void handleStatus() {
+    String json = "{\"status\":\"";
+    json += connectionStatus;
+    json += "\",\"ip\":\"";
+    json += WiFi.localIP().toString();
+    json += "\"}";
+
+    server.send(200, "application/json", json);
+}
+
+void startPortal() {
+    WiFi.mode(WIFI_AP_STA);
+
+    WiFi.softAPConfig(
+        apIP,
+        apIP,
+        IPAddress(255, 255, 255, 0)
+    );
+
+    if (!WiFi.softAP(AP_SSID, AP_PASSWORD)) {
+        Serial.println("Access point failed.");
+        return;
+    }
+
+    dnsServer.start(53, "*", apIP);
+
+    server.on("/", HTTP_GET, []() {
+        server.send_P(200, "text/html", PAGE);
+    });
+
+    server.on("/scan", HTTP_GET, handleScan);
+    server.on("/save", HTTP_POST, handleSave);
+    server.on("/status", HTTP_GET, handleStatus);
+
+    server.onNotFound([]() {
+        server.sendHeader(
+            "Location",
+            "http://192.168.4.1/",
+            true
+        );
+        server.send(302, "text/plain", "");
+    });
+
+    server.begin();
+    portalActive = true;
+
+    Serial.println("FerroCave Setup V2 started!");
+    Serial.println("Setup IP: 192.168.4.1");
+}
+
+void checkConnection() {
+    if (!connecting) return;
+
+    if (WiFi.status() == WL_CONNECTED) {
+        connecting = false;
+
+        if (!prefs.begin("fcwifi", false)) {
+            connectionStatus = "failed";
+            WiFi.disconnect();
+            return;
+        }
+
+        prefs.putString("ssid", pendingSSID);
+        prefs.putString("password", pendingPassword);
+        prefs.putString("device", pendingDevice);
+
+        bool saved =
+            prefs.getString("ssid", "") == pendingSSID &&
+            prefs.getString("password", "") == pendingPassword &&
+            prefs.getString("device", "") == pendingDevice;
+
+        prefs.end();
+        pendingPassword = "";
+
+        if (!saved) {
+            connectionStatus = "failed";
+            WiFi.disconnect();
+            return;
+        }
+
+        connectionStatus = "connected";
+
+        Serial.println("Wi-Fi connected successfully!");
+        Serial.print("IP address: ");
+        Serial.println(WiFi.localIP());
+        Serial.println("Configuration saved to NVS.");
+
+        restartPending = true;
+        restartAt = millis() + 15000;
+
+    } else if (millis() - connectStarted >= 25000) {
+        connecting = false;
+        connectionStatus = "failed";
+
+        WiFi.disconnect();
+        pendingPassword = "";
+
+        Serial.println("Wi-Fi connection failed.");
+        Serial.println("Setup portal remains available.");
+    }
+}
+
+void setup() {
+    Serial.begin(115200);
+    delay(2000);
+
+    Serial.println("\nFerroCave Wi-Fi Setup V2");
+
+    WiFi.persistent(false);
+    WiFi.setAutoReconnect(true);
+
+    if (!connectSavedWiFi()) {
+        startPortal();
+    }
+}
+
+void loop() {
+    if (portalActive) {
+        dnsServer.processNextRequest();
+        server.handleClient();
+        checkConnection();
+    }
+
+    if (restartPending &&
+        (int32_t)(millis() - restartAt) >= 0) {
+        ESP.restart();
+    }
+
+    delay(2);
+}
