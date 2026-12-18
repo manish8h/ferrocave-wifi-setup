@@ -4,6 +4,7 @@
 #include <WebServer.h>
 #include <DNSServer.h>
 #include <Preferences.h>
+#include <ESPmDNS.h>
 
 const char* AP_SSID = "FerroCave-Setup";
 const char* AP_PASSWORD = "FCsetup123";
@@ -13,6 +14,20 @@ IPAddress apIP(192, 168, 4, 1);
 WebServer server(80);
 DNSServer dnsServer;
 Preferences prefs;
+
+// V3.4 - Device management
+WebServer managementServer(80);
+bool managementActive = false;
+String adminPassword;
+String actionToken;
+
+
+// V3.3 - Hostname and mDNS
+String deviceHostname = "ferrocave-dns";
+bool mdnsActive = false;
+IPAddress mdnsIP;
+unsigned long lastMdnsAttempt = 0;
+
 
 // FerroCave V3.1 - Device management
 const int BOOT_BUTTON_PIN = 0;
@@ -26,6 +41,17 @@ unsigned long buttonPressedAt = 0;
 
 
 bool portalActive = false;
+
+// V3.2 - Automatic Wi-Fi recovery
+const unsigned long WIFI_RETRY_MS = 10000;
+const unsigned long WIFI_PORTAL_MS = 120000;
+
+bool recoveryEnabled = false;
+bool recoveryPortal = false;
+bool wifiDisconnected = false;
+unsigned long disconnectedAt = 0;
+unsigned long lastReconnectAt = 0;
+
 bool connecting = false;
 bool restartPending = false;
 
@@ -95,7 +121,7 @@ Show password
 
 <div id="status">Ready</div>
 
-<footer>FerroCave Technologies | Wi-Fi Setup V3.1</footer>
+<footer>FerroCave Technologies | Wi-Fi Setup V3.4</footer>
 </div>
 
 <script>
@@ -212,6 +238,83 @@ String jsonEscape(const String& value) {
     return result;
 }
 
+String sanitizeHostname(String name) {
+    name.toLowerCase();
+
+    String result;
+
+    for (size_t i = 0; i < name.length(); i++) {
+        char c = name[i];
+
+        if ((c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9')) {
+            result += c;
+        } else if (!result.isEmpty() &&
+                   !result.endsWith("-")) {
+            result += '-';
+        }
+
+        if (result.length() >= 32) break;
+    }
+
+    while (result.endsWith("-")) {
+        result.remove(result.length() - 1);
+    }
+
+    if (result.isEmpty()) {
+        result = "ferrocave-dns";
+    }
+
+    return result;
+}
+
+void loadDeviceHostname() {
+    if (prefs.begin("fcwifi", true)) {
+        deviceHostname = sanitizeHostname(
+            prefs.getString("device", "FerroCave-DNS")
+        );
+
+        prefs.end();
+    }
+
+    Serial.println("Device hostname: " + deviceHostname);
+}
+
+void checkMDNS() {
+    if (WiFi.status() != WL_CONNECTED) {
+        if (mdnsActive) {
+            MDNS.end();
+            mdnsActive = false;
+            Serial.println("mDNS stopped.");
+        }
+
+        return;
+    }
+
+    if (mdnsActive && mdnsIP != WiFi.localIP()) {
+        MDNS.end();
+        mdnsActive = false;
+    }
+
+    if (mdnsActive) return;
+
+    if (millis() - lastMdnsAttempt < 5000) return;
+
+    lastMdnsAttempt = millis();
+
+    if (MDNS.begin(deviceHostname.c_str())) {
+        mdnsActive = true;
+        mdnsIP = WiFi.localIP();
+
+        Serial.println("mDNS started successfully.");
+        Serial.println(
+            "Local hostname: " + deviceHostname + ".local"
+        );
+    } else {
+        Serial.println("mDNS startup failed. Will retry.");
+    }
+}
+
 bool connectSavedWiFi() {
     prefs.begin("fcwifi", true);
 
@@ -253,6 +356,11 @@ bool connectSavedWiFi() {
 }
 
 void handleScan() {
+    if (server.client().localIP() != apIP) {
+        server.send(403, "text/plain", "Setup AP access only");
+        return;
+    }
+
     if (connecting || restartPending) {
         server.send(409, "application/json",
                     "{\"error\":\"Connection in progress\"}");
@@ -296,6 +404,11 @@ void handleScan() {
 }
 
 void handleSave() {
+    if (server.client().localIP() != apIP) {
+        server.send(403, "text/plain", "Setup AP access only");
+        return;
+    }
+
     if (connecting || restartPending) {
         server.send(409, "text/plain", "Connection in progress");
         return;
@@ -332,6 +445,11 @@ void handleSave() {
 }
 
 void handleStatus() {
+    if (server.client().localIP() != apIP) {
+        server.send(403, "text/plain", "Setup AP access only");
+        return;
+    }
+
     String json = "{\"status\":\"";
     json += connectionStatus;
     json += "\",\"ip\":\"";
@@ -341,7 +459,18 @@ void handleStatus() {
     server.send(200, "application/json", json);
 }
 
+void stopManagement() {
+    if (!managementActive) return;
+
+    managementServer.stop();
+    managementActive = false;
+}
+
 void startPortal() {
+    stopManagement();
+
+    if (portalActive) return;
+
     WiFi.mode(WIFI_AP_STA);
 
     WiFi.softAPConfig(
@@ -377,7 +506,7 @@ void startPortal() {
     server.begin();
     portalActive = true;
 
-    Serial.println("FerroCave Setup V3.1 started!");
+    Serial.println("FerroCave Setup V3.4 started!");
     Serial.println("Setup IP: 192.168.4.1");
 }
 
@@ -507,23 +636,306 @@ void checkBootButton() {
     ESP.restart();
 }
 
+void checkWiFiRecovery() {
+    if (!recoveryEnabled || connecting || restartPending) {
+        return;
+    }
+
+    unsigned long now = millis();
+
+    if (WiFi.status() == WL_CONNECTED) {
+        if (wifiDisconnected) {
+            wifiDisconnected = false;
+
+            Serial.println("Wi-Fi connection restored.");
+            Serial.print("IP address: ");
+            Serial.println(WiFi.localIP());
+        }
+
+        if (recoveryPortal) {
+            dnsServer.stop();
+            server.stop();
+
+            WiFi.softAPdisconnect(true);
+            WiFi.mode(WIFI_STA);
+
+            portalActive = false;
+            recoveryPortal = false;
+
+            Serial.println("Recovery portal closed.");
+        }
+
+        return;
+    }
+
+    if (!wifiDisconnected) {
+        wifiDisconnected = true;
+        disconnectedAt = now;
+        lastReconnectAt = now;
+
+        Serial.println("Wi-Fi connection lost.");
+    }
+
+    if (now - lastReconnectAt >= WIFI_RETRY_MS) {
+        lastReconnectAt = now;
+
+        if (!portalActive ||
+            WiFi.scanComplete() != WIFI_SCAN_RUNNING) {
+            Serial.println("Attempting Wi-Fi reconnect...");
+            WiFi.reconnect();
+        }
+    }
+
+    if (!portalActive &&
+        now - disconnectedAt >= WIFI_PORTAL_MS) {
+
+        Serial.println("Starting Wi-Fi recovery portal.");
+
+        startPortal();
+        recoveryPortal = portalActive;
+    }
+}
+
+String randomToken() {
+    char token[25];
+
+    snprintf(token, sizeof(token), "%08lx%08lx%08lx",
+        (unsigned long)esp_random(),
+        (unsigned long)esp_random(),
+        (unsigned long)esp_random());
+
+    return String(token);
+}
+
+bool loadAdminPassword() {
+    if (!prefs.begin("fcwifi", false)) {
+        return false;
+    }
+
+    adminPassword = prefs.getString("adminPass", "");
+
+    if (adminPassword.isEmpty()) {
+        adminPassword = randomToken();
+
+        if (prefs.putString("adminPass", adminPassword) == 0) {
+            prefs.end();
+            adminPassword = "";
+            return false;
+        }
+
+        Serial.println("Administrator username: admin");
+        Serial.println("Administrator password: " + adminPassword);
+    }
+
+    prefs.end();
+    actionToken = randomToken();
+
+    return true;
+}
+
+bool requireAdmin() {
+    if (managementServer.authenticate(
+            "admin", adminPassword.c_str())) {
+        return true;
+    }
+
+    managementServer.requestAuthentication(DIGEST_AUTH);
+    return false;
+}
+
+String htmlEscape(String value) {
+    value.replace("&", "&amp;");
+    value.replace("<", "&lt;");
+    value.replace(">", "&gt;");
+    value.replace(String(char(34)), "&quot;");
+    value.replace("'", "&#39;");
+    return value;
+}
+
+String dashboardPage() {
+    String page = R"HTML(
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FerroCave Device Management</title>
+<style>
+*{box-sizing:border-box}
+body{font-family:Arial,sans-serif;background:#eef2f5;color:#102638;padding:20px}
+.card{max-width:520px;margin:auto;background:white;padding:24px;border-radius:16px}
+h1{color:#0d9488;margin-bottom:4px}
+.subtitle{color:#64748b}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.tile{background:#f1f5f9;padding:14px;border-radius:10px;overflow-wrap:anywhere}
+.label{font-size:12px;color:#64748b;margin-bottom:8px}
+button{width:100%;padding:14px;border:0;border-radius:8px;background:#0d9488;color:white;font-size:16px;margin-top:12px}
+.secondary{background:#334155}
+footer{text-align:center;color:#64748b;font-size:12px;margin-top:24px}
+</style>
+</head>
+<body>
+<div class="card">
+<h1>FerroCave</h1>
+<p class="subtitle">Device Management V3.4</p>
+<div class="grid">
+)HTML";
+
+    auto tile = [&](String label, String value) {
+        page += "<div class='tile'><div class='label'>";
+        page += label;
+        page += "</div><strong>";
+        page += htmlEscape(value);
+        page += "</strong></div>";
+    };
+
+    tile("Status", "Online");
+    tile("Firmware", "V3.4");
+    tile("Wi-Fi network", WiFi.SSID());
+    tile("IP address", WiFi.localIP().toString());
+    tile("Signal strength", String(WiFi.RSSI()) + " dBm");
+    tile("Free heap", String(ESP.getFreeHeap() / 1024) + " KB");
+    tile("Hostname", deviceHostname + ".local");
+    tile("MAC address", WiFi.macAddress());
+    tile("Chip model", String(ESP.getChipModel()));
+    tile("Uptime", String(millis() / 1000) + " seconds");
+
+    page += "</div>";
+
+    page += "<form method='POST' action='/restart'>";
+    page += "<input type='hidden' name='token' value='";
+    page += actionToken;
+    page += "'><button class='secondary'>Restart Device</button></form>";
+
+    page += "<form method='POST' action='/wifi-setup'>";
+    page += "<input type='hidden' name='token' value='";
+    page += actionToken;
+    page += "'><button>Enter Wi-Fi Setup</button></form>";
+
+    page += "<footer>FerroCave Technologies</footer>";
+    page += "</div></body></html>";
+
+    return page;
+}
+
+bool authorizeAction() {
+    if (!requireAdmin()) return false;
+
+    if (managementServer.arg("token") != actionToken) {
+        managementServer.send(403, "text/plain", "Invalid request");
+        return false;
+    }
+
+    return true;
+}
+
+void registerManagementRoutes() {
+    managementServer.on("/", HTTP_GET, []() {
+        if (!requireAdmin()) return;
+
+        managementServer.sendHeader("Cache-Control", "no-store");
+        managementServer.send(200, "text/html", dashboardPage());
+    });
+
+    managementServer.on("/restart", HTTP_POST, []() {
+        if (!authorizeAction()) return;
+
+        managementServer.send(200, "text/plain",
+            "Device restarting...");
+
+        restartPending = true;
+        restartAt = millis() + 1500;
+    });
+
+    managementServer.on("/wifi-setup", HTTP_POST, []() {
+        if (!authorizeAction()) return;
+
+        if (!prefs.begin("fcwifi", false)) {
+            managementServer.send(500, "text/plain", "Storage error");
+            return;
+        }
+
+        bool saved = prefs.putBool("forceSetup", true) > 0;
+        prefs.end();
+
+        if (!saved) {
+            managementServer.send(500, "text/plain", "Storage error");
+            return;
+        }
+
+        managementServer.send(200, "text/plain",
+            "Restarting. Connect to FerroCave-Setup.");
+
+        restartPending = true;
+        restartAt = millis() + 1500;
+    });
+
+    managementServer.onNotFound([]() {
+        managementServer.send(404, "text/plain", "Not found");
+    });
+}
+
+void checkManagement() {
+    if (portalActive || WiFi.status() != WL_CONNECTED) {
+        stopManagement();
+        return;
+    }
+
+    if (!managementActive) {
+        if (adminPassword.isEmpty() && !loadAdminPassword()) {
+            return;
+        }
+
+        managementServer.begin();
+        managementActive = true;
+
+        Serial.println("Device management dashboard started.");
+        Serial.println("http://" + deviceHostname + ".local");
+    }
+
+    managementServer.handleClient();
+}
+
 void setup() {
     Serial.begin(115200);
     pinMode(BOOT_BUTTON_PIN, INPUT_PULLUP);
     delay(2000);
 
-    Serial.println("\nFerroCave Wi-Fi Setup V3.1");
+    Serial.println("\nFerroCave Wi-Fi Setup V3.4");
+
+    loadDeviceHostname();
+    registerManagementRoutes();
+
+    WiFi.setHostname(deviceHostname.c_str());
 
     WiFi.persistent(false);
     WiFi.setAutoReconnect(true);
 
-    if (consumeSetupRequest() || !connectSavedWiFi()) {
+    if (consumeSetupRequest()) {
         startPortal();
+    } else if (connectSavedWiFi()) {
+        recoveryEnabled = true;
+    } else {
+        startPortal();
+
+        if (prefs.begin("fcwifi", true)) {
+            String ssid = prefs.getString("ssid", "");
+            String password = prefs.getString("password", "");
+            prefs.end();
+
+            if (!ssid.isEmpty() && portalActive) {
+                recoveryEnabled = true;
+                recoveryPortal = true;
+                WiFi.begin(ssid.c_str(), password.c_str());
+            }
+        }
     }
 }
 
 void loop() {
     checkBootButton();
+    checkWiFiRecovery();
+    checkMDNS();
+    checkManagement();
 
     if (portalActive) {
         dnsServer.processNextRequest();
