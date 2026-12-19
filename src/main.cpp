@@ -6,8 +6,11 @@
 #include <Preferences.h>
 #include <ESPmDNS.h>
 
-const char* AP_SSID = "FerroCave-Setup";
-const char* AP_PASSWORD = "FCsetup123";
+String AP_SSID;
+String deviceID;
+String defaultHostname;
+String AP_PASSWORD;
+bool identityReady = false;
 
 IPAddress apIP(192, 168, 4, 1);
 
@@ -15,13 +18,13 @@ WebServer server(80);
 DNSServer dnsServer;
 Preferences prefs;
 
-// V3.5 - Device management
+// V3.7.1a - Device management
 WebServer managementServer(80);
 bool managementActive = false;
 String adminPassword;
 String actionToken;
 
-// V3.5 - Advanced management
+// V3.7.1a - Advanced management
 bool migrationPending = false;
 bool migrationStarted = false;
 unsigned long migrationAt = 0;
@@ -31,7 +34,7 @@ String migrationPassword;
 
 
 // V3.3 - Hostname and mDNS
-String deviceHostname = "ferrocave-dns";
+String deviceHostname;
 bool mdnsActive = false;
 IPAddress mdnsIP;
 unsigned long lastMdnsAttempt = 0;
@@ -129,7 +132,7 @@ Show password
 
 <div id="status">Ready</div>
 
-<footer>FerroCave Technologies | Wi-Fi Setup V3.5</footer>
+<footer>FerroCave Technologies | Wi-Fi Setup V3.7.1a</footer>
 </div>
 
 <script>
@@ -270,16 +273,18 @@ String sanitizeHostname(String name) {
     }
 
     if (result.isEmpty()) {
-        result = "ferrocave-dns";
+        result = defaultHostname;
     }
 
     return result;
 }
 
 void loadDeviceHostname() {
+    deviceHostname = defaultHostname;
+
     if (prefs.begin("fcwifi", true)) {
         deviceHostname = sanitizeHostname(
-            prefs.getString("device", "FerroCave-DNS")
+            prefs.getString("device", defaultHostname)
         );
 
         prefs.end();
@@ -475,6 +480,11 @@ void stopManagement() {
 }
 
 void startPortal() {
+    if (!identityReady) {
+        Serial.println("Device identity unavailable.");
+        return;
+    }
+
     stopManagement();
 
     if (portalActive) return;
@@ -487,7 +497,7 @@ void startPortal() {
         IPAddress(255, 255, 255, 0)
     );
 
-    if (!WiFi.softAP(AP_SSID, AP_PASSWORD)) {
+    if (!WiFi.softAP(AP_SSID.c_str(), AP_PASSWORD.c_str())) {
         Serial.println("Access point failed.");
         return;
     }
@@ -514,8 +524,10 @@ void startPortal() {
     server.begin();
     portalActive = true;
 
-    Serial.println("FerroCave Setup V3.5 started!");
+    Serial.println("FerroCave Setup V3.7.1a started!");
     Serial.println("Setup IP: 192.168.4.1");
+    Serial.println("Setup SSID: " + AP_SSID);
+    Serial.println("Setup password: " + AP_PASSWORD);
 }
 
 void checkConnection() {
@@ -787,7 +799,7 @@ footer{text-align:center;color:#64748b;font-size:12px;margin-top:24px}
 <body>
 <div class="card">
 <h1>FerroCave</h1>
-<p class="subtitle">Device Management V3.5</p>
+<p class="subtitle">Device Management V3.7.1a</p>
 <div class="grid">
 )HTML";
 
@@ -800,7 +812,9 @@ footer{text-align:center;color:#64748b;font-size:12px;margin-top:24px}
     };
 
     tile("Status", "Online");
-    tile("Firmware", "V3.5");
+    tile("Firmware", "V3.7.1a");
+    tile("Device ID", deviceID);
+    tile("Setup network", AP_SSID);
     tile("Wi-Fi network", WiFi.SSID());
     tile("IP address", WiFi.localIP().toString());
     tile("Signal strength", String(WiFi.RSSI()) + " dBm");
@@ -974,7 +988,7 @@ void registerManagementRoutes() {
         }
 
         managementServer.send(200, "text/plain",
-            "Restarting. Connect to FerroCave-Setup.");
+            "Restarting. Connect to " + AP_SSID);
 
         restartPending = true;
         restartAt = millis() + 1500;
@@ -1109,7 +1123,7 @@ void registerManagementRoutes() {
         }
 
         managementServer.send(200, "text/plain",
-            "Factory reset complete. Connect to FerroCave-Setup.");
+            "Factory reset complete. Connect to " + AP_SSID);
 
         scheduleRestart();
     });
@@ -1145,12 +1159,117 @@ void checkManagement() {
     managementServer.handleClient();
 }
 
+// V3.7.1aa - Customer-friendly setup credentials
+
+const char SETUP_ALPHABET[] =
+    "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+
+String generateSetupPassword() {
+    String password;
+
+    const uint32_t count = sizeof(SETUP_ALPHABET) - 1;
+    const uint32_t threshold = (0u - count) % count;
+
+    for (int i = 0; i < 12; i++) {
+        if (i == 4 || i == 8) {
+            password += '-';
+        }
+
+        uint32_t value;
+
+        do {
+            value = esp_random();
+        } while (value < threshold);
+
+        password += SETUP_ALPHABET[value % count];
+    }
+
+    return password;
+}
+
+bool validSetupPassword(const String& password) {
+    if (password.length() != 14) return false;
+
+    for (size_t i = 0; i < password.length(); i++) {
+        if (i == 4 || i == 9) {
+            if (password[i] != '-') return false;
+        } else {
+            if (strchr(SETUP_ALPHABET, password[i]) == nullptr) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
+bool initializeDeviceIdentity() {
+    uint64_t mac = ESP.getEfuseMac();
+
+    char fullID[13];
+    char suffix[7];
+
+    snprintf(fullID, sizeof(fullID), "%012llX",
+             (unsigned long long)(mac & 0xFFFFFFFFFFFFULL));
+
+    snprintf(suffix, sizeof(suffix), "%06lX",
+             (unsigned long)(mac & 0xFFFFFFULL));
+
+    deviceID = String(fullID);
+
+    AP_SSID = "FerroCave-Setup-" + String(suffix);
+
+    defaultHostname = "ferrocave-" + String(suffix);
+    defaultHostname.toLowerCase();
+
+    Preferences identity;
+
+    if (!identity.begin("fcidentity", false)) {
+        Serial.println("Identity storage unavailable.");
+        return false;
+    }
+
+    AP_PASSWORD = identity.getString("setupPass", "");
+
+    if (!validSetupPassword(AP_PASSWORD)) {
+        AP_PASSWORD = generateSetupPassword();
+
+        size_t written =
+            identity.putString("setupPass", AP_PASSWORD);
+
+        if (written == 0 ||
+            identity.getString("setupPass", "") != AP_PASSWORD) {
+
+            identity.end();
+            AP_PASSWORD = "";
+
+            Serial.println("Identity storage failed.");
+            return false;
+        }
+
+        Serial.println("New device identity initialized.");
+    }
+
+    identity.end();
+
+    Serial.println("Device ID: " + deviceID);
+    Serial.println("Setup SSID: " + AP_SSID);
+
+    return true;
+}
+
 void setup() {
     Serial.begin(115200);
     pinMode(BOOT_BUTTON_PIN, INPUT_PULLUP);
     delay(2000);
 
-    Serial.println("\nFerroCave Wi-Fi Setup V3.5");
+    Serial.println("\nFerroCave Wi-Fi Setup V3.7.1a");
+
+    identityReady = initializeDeviceIdentity();
+
+    if (!identityReady) {
+        Serial.println("Setup AP disabled for safety.");
+    }
 
     loadDeviceHostname();
     registerManagementRoutes();
