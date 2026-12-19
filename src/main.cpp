@@ -18,13 +18,13 @@ WebServer server(80);
 DNSServer dnsServer;
 Preferences prefs;
 
-// V3.7.1c - Device management
+// V3.7.2 - Device management
 WebServer managementServer(80);
 bool managementActive = false;
 String adminPassword;
 String actionToken;
 
-// V3.7.1c - Advanced management
+// V3.7.2 - Advanced management
 bool migrationPending = false;
 bool migrationStarted = false;
 unsigned long migrationAt = 0;
@@ -136,7 +136,7 @@ Show password
 
 <div id="status">Ready</div>
 
-<footer>FerroCave Technologies | Wi-Fi Setup V3.7.1c</footer>
+<footer>FerroCave Technologies | Wi-Fi Setup V3.7.2</footer>
 </div>
 
 <script>
@@ -647,10 +647,12 @@ Use at least 12 characters. Keep your password safe.
     server.begin();
     portalActive = true;
 
-    Serial.println("FerroCave Setup V3.7.1c started!");
+    Serial.println("FerroCave Setup V3.7.2 started!");
     Serial.println("Setup IP: 192.168.4.1");
     Serial.println("Setup SSID: " + AP_SSID);
+    #if defined(FERROCAVE_DEV_MODE)
     Serial.println("Setup password: " + AP_PASSWORD);
+    #endif
 }
 
 void checkConnection() {
@@ -899,13 +901,217 @@ bool loadAdminPassword() {
 }
 
 
+// V3.7.2 - Login and API security
+
+const uint8_t MAX_SECURITY_CLIENTS = 16;
+const uint8_t MAX_LOGIN_FAILURES = 5;
+const uint16_t MAX_REQUESTS_PER_MINUTE = 60;
+
+const unsigned long LOGIN_LOCKOUT_MS = 300000;
+const unsigned long REQUEST_WINDOW_MS = 60000;
+const unsigned long FAILURE_WINDOW_MS = 300000;
+
+struct SecurityClient {
+    bool used = false;
+    IPAddress ip;
+    uint8_t failures = 0;
+    uint16_t requests = 0;
+    unsigned long lastSeen = 0;
+    unsigned long windowStarted = 0;
+    unsigned long failureStarted = 0;
+    unsigned long lockedAt = 0;
+    bool locked = false;
+};
+
+SecurityClient securityClients[MAX_SECURITY_CLIENTS];
+
+bool isClientLocked(SecurityClient& client,
+                    unsigned long now) {
+
+    if (client.locked &&
+        now - client.lockedAt >= LOGIN_LOCKOUT_MS) {
+
+        client.locked = false;
+        client.failures = 0;
+
+        Serial.println(
+            "[SECURITY] Lockout expired: " +
+            client.ip.toString()
+        );
+    }
+
+    return client.locked;
+}
+
+SecurityClient* getSecurityClient(IPAddress ip) {
+
+    unsigned long now = millis();
+
+    SecurityClient* available = nullptr;
+    SecurityClient* oldest = nullptr;
+
+    for (auto& client : securityClients) {
+
+        if (client.used && client.ip == ip) {
+            client.lastSeen = now;
+            return &client;
+        }
+
+        if (!client.used) {
+            if (!available) available = &client;
+            continue;
+        }
+
+        if (!isClientLocked(client, now) &&
+            now - client.lastSeen >= FAILURE_WINDOW_MS) {
+
+            if (!oldest ||
+                now - client.lastSeen >
+                now - oldest->lastSeen) {
+
+                oldest = &client;
+            }
+        }
+    }
+
+    SecurityClient* selected =
+        available ? available : oldest;
+
+    if (!selected) return nullptr;
+
+    *selected = SecurityClient();
+
+    selected->used = true;
+    selected->ip = ip;
+    selected->lastSeen = now;
+    selected->windowStarted = now;
+
+    return selected;
+}
+
+void sendRateLimited(unsigned long seconds,
+                     const char* message) {
+
+    managementServer.sendHeader(
+        "Retry-After", String(seconds)
+    );
+
+    managementServer.sendHeader(
+        "Cache-Control", "no-store"
+    );
+
+    managementServer.send(
+        429, "text/plain", message
+    );
+}
+
 bool requireAdmin() {
+
+    unsigned long now = millis();
+
+    IPAddress ip =
+        managementServer.client().remoteIP();
+
+    SecurityClient* client =
+        getSecurityClient(ip);
+
+    if (!client) {
+        sendRateLimited(
+            300, "Security client table full"
+        );
+        return false;
+    }
+
+    if (isClientLocked(*client, now)) {
+
+        unsigned long remaining =
+            LOGIN_LOCKOUT_MS -
+            (now - client->lockedAt);
+
+        sendRateLimited(
+            (remaining + 999) / 1000,
+            "Too many failed logins. Try again later."
+        );
+
+        return false;
+    }
+
+    if (now - client->windowStarted >=
+        REQUEST_WINDOW_MS) {
+
+        client->windowStarted = now;
+        client->requests = 0;
+    }
+
+    if (client->requests >=
+        MAX_REQUESTS_PER_MINUTE) {
+
+        unsigned long remaining =
+            REQUEST_WINDOW_MS -
+            (now - client->windowStarted);
+
+        sendRateLimited(
+            (remaining + 999) / 1000,
+            "Request limit exceeded."
+        );
+
+        return false;
+    }
+
+    client->requests++;
+
     if (managementServer.authenticate(
             "admin", adminPassword.c_str())) {
+
+        client->failures = 0;
         return true;
     }
 
+    // An initial Digest challenge is not a failed login.
+    String authorization =
+        managementServer.header("Authorization");
+
+    if (!authorization.isEmpty()) {
+
+        if (client->failures == 0 ||
+            now - client->failureStarted >=
+                FAILURE_WINDOW_MS) {
+
+            client->failures = 0;
+            client->failureStarted = now;
+        }
+
+        client->failures++;
+
+        Serial.printf(
+            "[SECURITY] Failed login from %s (%u/%u)",
+            ip.toString().c_str(),
+            (unsigned int)client->failures,
+            (unsigned int)MAX_LOGIN_FAILURES
+        );
+        Serial.println();
+
+        if (client->failures >= MAX_LOGIN_FAILURES) {
+
+            client->locked = true;
+            client->lockedAt = now;
+
+            Serial.println(
+                "[SECURITY] Client locked: " +
+                ip.toString()
+            );
+
+            sendRateLimited(
+                LOGIN_LOCKOUT_MS / 1000,
+                "Too many failed logins. Try again later."
+            );
+
+            return false;
+        }
+    }
+
     managementServer.requestAuthentication(DIGEST_AUTH);
+
     return false;
 }
 
@@ -945,7 +1151,7 @@ footer{text-align:center;color:#64748b;font-size:12px;margin-top:24px}
 <body>
 <div class="card">
 <h1>FerroCave</h1>
-<p class="subtitle">Device Management V3.7.1c</p>
+<p class="subtitle">Device Management V3.7.2</p>
 <div class="grid">
 )HTML";
 
@@ -958,7 +1164,7 @@ footer{text-align:center;color:#64748b;font-size:12px;margin-top:24px}
     };
 
     tile("Status", "Online");
-    tile("Firmware", "V3.7.1c");
+    tile("Firmware", "V3.7.2");
     tile("Device ID", deviceID);
     tile("Setup network", AP_SSID);
     tile("Wi-Fi network", WiFi.SSID());
@@ -1020,7 +1226,13 @@ footer{text-align:center;color:#64748b;font-size:12px;margin-top:24px}
 bool authorizeAction() {
     if (!requireAdmin()) return false;
 
-    if (managementServer.arg("token") != actionToken) {
+    if (actionToken.isEmpty() ||
+        managementServer.arg("token") != actionToken) {
+
+        Serial.println(
+            "[SECURITY] Invalid action token from " +
+            managementServer.client().remoteIP().toString()
+        );
         managementServer.send(403, "text/plain", "Invalid request");
         return false;
     }
@@ -1298,6 +1510,9 @@ void checkManagement() {
             return;
         }
 
+        const char* headers[] = {"Authorization"};
+        managementServer.collectHeaders(headers, 1);
+
         managementServer.begin();
         managementActive = true;
 
@@ -1308,7 +1523,7 @@ void checkManagement() {
     managementServer.handleClient();
 }
 
-// V3.7.1c - Customer-friendly setup credentials
+// V3.7.2 - Customer-friendly setup credentials
 
 const char SETUP_ALPHABET[] =
     "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
@@ -1412,7 +1627,7 @@ void setup() {
     pinMode(BOOT_BUTTON_PIN, INPUT_PULLUP);
     delay(2000);
 
-    Serial.println("\nFerroCave Wi-Fi Setup V3.7.1c");
+    Serial.println("\nFerroCave Wi-Fi Setup V3.7.2");
 
     identityReady = initializeDeviceIdentity();
 
