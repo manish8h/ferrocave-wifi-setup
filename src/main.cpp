@@ -15,11 +15,19 @@ WebServer server(80);
 DNSServer dnsServer;
 Preferences prefs;
 
-// V3.4 - Device management
+// V3.5 - Device management
 WebServer managementServer(80);
 bool managementActive = false;
 String adminPassword;
 String actionToken;
+
+// V3.5 - Advanced management
+bool migrationPending = false;
+bool migrationStarted = false;
+unsigned long migrationAt = 0;
+String migrationSSID;
+String migrationPassword;
+
 
 
 // V3.3 - Hostname and mDNS
@@ -121,7 +129,7 @@ Show password
 
 <div id="status">Ready</div>
 
-<footer>FerroCave Technologies | Wi-Fi Setup V3.4</footer>
+<footer>FerroCave Technologies | Wi-Fi Setup V3.5</footer>
 </div>
 
 <script>
@@ -506,7 +514,7 @@ void startPortal() {
     server.begin();
     portalActive = true;
 
-    Serial.println("FerroCave Setup V3.4 started!");
+    Serial.println("FerroCave Setup V3.5 started!");
     Serial.println("Setup IP: 192.168.4.1");
 }
 
@@ -637,7 +645,7 @@ void checkBootButton() {
 }
 
 void checkWiFiRecovery() {
-    if (!recoveryEnabled || connecting || restartPending) {
+    if (!recoveryEnabled || connecting || restartPending || migrationPending) {
         return;
     }
 
@@ -770,13 +778,16 @@ h1{color:#0d9488;margin-bottom:4px}
 .label{font-size:12px;color:#64748b;margin-bottom:8px}
 button{width:100%;padding:14px;border:0;border-radius:8px;background:#0d9488;color:white;font-size:16px;margin-top:12px}
 .secondary{background:#334155}
+input{width:100%;padding:12px;margin-top:10px;border:1px solid #cbd5e1;border-radius:8px;font-size:16px}
+hr{border:0;border-top:1px solid #e2e8f0;margin:24px 0}
+h3{color:#334155}
 footer{text-align:center;color:#64748b;font-size:12px;margin-top:24px}
 </style>
 </head>
 <body>
 <div class="card">
 <h1>FerroCave</h1>
-<p class="subtitle">Device Management V3.4</p>
+<p class="subtitle">Device Management V3.5</p>
 <div class="grid">
 )HTML";
 
@@ -789,7 +800,7 @@ footer{text-align:center;color:#64748b;font-size:12px;margin-top:24px}
     };
 
     tile("Status", "Online");
-    tile("Firmware", "V3.4");
+    tile("Firmware", "V3.5");
     tile("Wi-Fi network", WiFi.SSID());
     tile("IP address", WiFi.localIP().toString());
     tile("Signal strength", String(WiFi.RSSI()) + " dBm");
@@ -811,6 +822,35 @@ footer{text-align:center;color:#64748b;font-size:12px;margin-top:24px}
     page += actionToken;
     page += "'><button>Enter Wi-Fi Setup</button></form>";
 
+    page += "<hr><h3>Change Wi-Fi Network</h3>";
+    page += "<form method='POST' action='/change-wifi'>";
+    page += "<input type='hidden' name='token' value='" + actionToken + "'>";
+    page += "<input name='ssid' placeholder='New Wi-Fi SSID' maxlength='32' required>";
+    page += "<input type='password' name='password' placeholder='Wi-Fi password' maxlength='63'>";
+    page += "<button>Test and Change Wi-Fi</button></form>";
+
+    page += "<hr><h3>Device Name</h3>";
+    page += "<form method='POST' action='/change-name'>";
+    page += "<input type='hidden' name='token' value='" + actionToken + "'>";
+    page += "<input name='device' maxlength='32' required value='";
+    page += htmlEscape(deviceHostname);
+    page += "'><button>Save Device Name</button></form>";
+
+    page += "<hr><h3>Administrator Password</h3>";
+    page += "<form method='POST' action='/change-password'>";
+    page += "<input type='hidden' name='token' value='" + actionToken + "'>";
+    page += "<input type='password' name='current' placeholder='Current password' required>";
+    page += "<input type='password' name='newpass' placeholder='New password' minlength='12' maxlength='64' required>";
+    page += "<input type='password' name='confirm' placeholder='Confirm new password' required>";
+    page += "<button>Change Password</button></form>";
+
+    page += "<hr><h3>Factory Reset</h3>";
+    page += "<form method='POST' action='/factory-reset'>";
+    page += "<input type='hidden' name='token' value='" + actionToken + "'>";
+    page += "<input type='password' name='current' placeholder='Admin password' required>";
+    page += "<input name='confirm' placeholder='Type RESET to confirm' required>";
+    page += "<button style='background:#b91c1c'>Factory Reset</button></form>";
+
     page += "<footer>FerroCave Technologies</footer>";
     page += "</div></body></html>";
 
@@ -826,6 +866,77 @@ bool authorizeAction() {
     }
 
     return true;
+}
+
+void scheduleRestart() {
+    restartPending = true;
+    restartAt = millis() + 1500;
+}
+
+void checkWiFiMigration() {
+    if (!migrationPending) return;
+
+    if (!migrationStarted) {
+        if (millis() - migrationAt < 1500) return;
+
+        migrationStarted = true;
+        migrationAt = millis();
+
+        Serial.println("Testing new Wi-Fi: " + migrationSSID);
+
+        stopManagement();
+        WiFi.setAutoReconnect(false);
+        WiFi.disconnect();
+        WiFi.begin(migrationSSID.c_str(),
+                   migrationPassword.c_str());
+
+        return;
+    }
+
+    if (WiFi.status() == WL_CONNECTED &&
+        WiFi.SSID() == migrationSSID &&
+        WiFi.localIP() != IPAddress(0, 0, 0, 0)) {
+
+        bool saved = false;
+
+        if (prefs.begin("fcwifi", false)) {
+            String oldSSID = prefs.getString("ssid", "");
+            String oldPass = prefs.getString("password", "");
+
+            prefs.putString("ssid", migrationSSID);
+            prefs.putString("password", migrationPassword);
+
+            saved =
+                prefs.getString("ssid", "") == migrationSSID &&
+                prefs.getString("password", "") == migrationPassword;
+
+            if (!saved) {
+                prefs.putString("ssid", oldSSID);
+                prefs.putString("password", oldPass);
+            }
+
+            prefs.end();
+        }
+
+        if (saved) {
+            Serial.println("New Wi-Fi verified and saved.");
+            Serial.print("New IP: ");
+            Serial.println(WiFi.localIP());
+        } else {
+            Serial.println("Storage error. Restoring previous network.");
+        }
+
+        migrationPassword = "";
+        ESP.restart();
+    }
+
+    if (millis() - migrationAt >= 25000) {
+        Serial.println("New Wi-Fi failed.");
+        Serial.println("Rolling back to previous Wi-Fi.");
+
+        migrationPassword = "";
+        ESP.restart();
+    }
 }
 
 void registerManagementRoutes() {
@@ -869,12 +980,151 @@ void registerManagementRoutes() {
         restartAt = millis() + 1500;
     });
 
+    managementServer.on("/change-wifi", HTTP_POST, []() {
+        if (!authorizeAction()) return;
+
+        if (migrationPending || restartPending) {
+            managementServer.send(409, "text/plain", "Device busy");
+            return;
+        }
+
+        String ssid = managementServer.arg("ssid");
+        String password = managementServer.arg("password");
+
+        if (ssid.isEmpty() || ssid.length() > 32 ||
+            password.length() > 63 ||
+            (!password.isEmpty() && password.length() < 8)) {
+            managementServer.send(400, "text/plain", "Invalid Wi-Fi settings");
+            return;
+        }
+
+        migrationSSID = ssid;
+        migrationPassword = password;
+        migrationPending = true;
+        migrationStarted = false;
+        migrationAt = millis();
+
+        managementServer.send(200, "text/plain",
+            "Testing new Wi-Fi. If connection fails, previous settings will be restored.");
+    });
+
+    managementServer.on("/change-name", HTTP_POST, []() {
+        if (!authorizeAction()) return;
+
+        if (migrationPending || restartPending) {
+            managementServer.send(409, "text/plain", "Device busy");
+            return;
+        }
+
+        String name = sanitizeHostname(managementServer.arg("device"));
+
+        if (!prefs.begin("fcwifi", false)) {
+            managementServer.send(500, "text/plain", "Storage error");
+            return;
+        }
+
+        bool saved = prefs.putString("device", name) > 0;
+        prefs.end();
+
+        if (!saved) {
+            managementServer.send(500, "text/plain", "Storage error");
+            return;
+        }
+
+        managementServer.send(200, "text/plain",
+            "Restarting. New address: http://" + name + ".local");
+
+        scheduleRestart();
+    });
+
+    managementServer.on("/change-password", HTTP_POST, []() {
+        if (!authorizeAction()) return;
+
+        if (migrationPending || restartPending) {
+            managementServer.send(409, "text/plain", "Device busy");
+            return;
+        }
+
+        String current = managementServer.arg("current");
+        String next = managementServer.arg("newpass");
+
+        if (current != adminPassword) {
+            managementServer.send(403, "text/plain", "Incorrect current password");
+            return;
+        }
+
+        if (next.length() < 12 || next.length() > 64 ||
+            next != managementServer.arg("confirm")) {
+            managementServer.send(400, "text/plain", "Invalid password or confirmation");
+            return;
+        }
+
+        if (!prefs.begin("fcwifi", false)) {
+            managementServer.send(500, "text/plain", "Storage error");
+            return;
+        }
+
+        bool saved = prefs.putString("adminPass", next) > 0;
+        prefs.end();
+
+        if (!saved) {
+            managementServer.send(500, "text/plain", "Storage error");
+            return;
+        }
+
+        adminPassword = next;
+        actionToken = randomToken();
+
+        managementServer.send(200, "text/plain",
+            "Password changed. Restarting device.");
+
+        scheduleRestart();
+    });
+
+    managementServer.on("/factory-reset", HTTP_POST, []() {
+        if (!authorizeAction()) return;
+
+        if (migrationPending || restartPending) {
+            managementServer.send(409, "text/plain", "Device busy");
+            return;
+        }
+
+        if (managementServer.arg("current") != adminPassword ||
+            managementServer.arg("confirm") != "RESET") {
+            managementServer.send(403, "text/plain", "Reset confirmation failed");
+            return;
+        }
+
+        if (!prefs.begin("fcwifi", false)) {
+            managementServer.send(500, "text/plain", "Storage error");
+            return;
+        }
+
+        bool cleared = prefs.clear();
+        prefs.end();
+
+        if (!cleared) {
+            managementServer.send(500, "text/plain", "Reset failed");
+            return;
+        }
+
+        managementServer.send(200, "text/plain",
+            "Factory reset complete. Connect to FerroCave-Setup.");
+
+        scheduleRestart();
+    });
+
     managementServer.onNotFound([]() {
         managementServer.send(404, "text/plain", "Not found");
     });
 }
 
 void checkManagement() {
+    if (migrationPending && migrationStarted) {
+        stopManagement();
+        return;
+    }
+
     if (portalActive || WiFi.status() != WL_CONNECTED) {
         stopManagement();
         return;
@@ -900,7 +1150,7 @@ void setup() {
     pinMode(BOOT_BUTTON_PIN, INPUT_PULLUP);
     delay(2000);
 
-    Serial.println("\nFerroCave Wi-Fi Setup V3.4");
+    Serial.println("\nFerroCave Wi-Fi Setup V3.5");
 
     loadDeviceHostname();
     registerManagementRoutes();
@@ -935,6 +1185,7 @@ void loop() {
     checkBootButton();
     checkWiFiRecovery();
     checkMDNS();
+    checkWiFiMigration();
     checkManagement();
 
     if (portalActive) {
