@@ -18,13 +18,13 @@ WebServer server(80);
 DNSServer dnsServer;
 Preferences prefs;
 
-// V3.7.1a - Device management
+// V3.7.1c - Device management
 WebServer managementServer(80);
 bool managementActive = false;
 String adminPassword;
 String actionToken;
 
-// V3.7.1a - Advanced management
+// V3.7.1c - Advanced management
 bool migrationPending = false;
 bool migrationStarted = false;
 unsigned long migrationAt = 0;
@@ -71,6 +71,8 @@ unsigned long restartAt = 0;
 
 String pendingSSID;
 String pendingPassword;
+String pendingAdminPassword;
+bool adminSetupRequired = false;
 String pendingDevice;
 String connectionStatus = "idle";
 
@@ -126,13 +128,15 @@ Show password
 <label>Device Name</label>
 <input name="device" value="FerroCave-DNS" required maxlength="32">
 
+<!-- ADMIN_SETUP_FIELDS -->
+
 <button id="save" type="submit">Save &amp; Connect</button>
 
 </form>
 
 <div id="status">Ready</div>
 
-<footer>FerroCave Technologies | Wi-Fi Setup V3.7.1a</footer>
+<footer>FerroCave Technologies | Wi-Fi Setup V3.7.1c</footer>
 </div>
 
 <script>
@@ -148,6 +152,13 @@ networks.onchange = () => {
 function togglePassword(el) {
     document.getElementById('password').type =
         el.checked ? 'text' : 'password';
+
+    ['adminPassword', 'adminConfirm'].forEach(id => {
+        const field = document.getElementById(id);
+        if (field) {
+            field.type = el.checked ? 'text' : 'password';
+        }
+    });
 }
 
 async function scan() {
@@ -179,6 +190,24 @@ async function scan() {
 
 document.getElementById('config').onsubmit = async e => {
     e.preventDefault();
+
+    const admin = document.getElementById('adminPassword');
+    const confirm = document.getElementById('adminConfirm');
+
+    if (admin && confirm) {
+        if (admin.value.length < 12 ||
+            admin.value.length > 64) {
+            statusBox.textContent =
+                'Admin password must contain 12-64 characters.';
+            return;
+        }
+
+        if (admin.value !== confirm.value) {
+            statusBox.textContent =
+                'Administrator passwords do not match.';
+            return;
+        }
+    }
     saveButton.disabled = true;
     statusBox.textContent = 'Connecting to Wi-Fi...';
 
@@ -440,6 +469,39 @@ void handleSave() {
         return;
     }
 
+    pendingAdminPassword = "";
+
+    if (adminSetupRequired) {
+        String candidate = server.arg("adminPassword");
+        String confirmation = server.arg("adminConfirm");
+
+        if (candidate.length() < 12 ||
+            candidate.length() > 64 ||
+            candidate != confirmation) {
+
+            pendingPassword = "";
+
+            server.send(
+                400, "text/plain",
+                "Invalid administrator password or confirmation"
+            );
+            return;
+        }
+
+        pendingAdminPassword = candidate;
+
+    } else if (server.hasArg("adminPassword") ||
+               server.hasArg("adminConfirm")) {
+
+        pendingPassword = "";
+
+        server.send(
+            403, "text/plain",
+            "Administrator password already configured"
+        );
+        return;
+    }
+
     server.send(200, "text/plain", "Connecting");
 
     WiFi.scanDelete();
@@ -489,6 +551,16 @@ void startPortal() {
 
     if (portalActive) return;
 
+    if (!prefs.begin("fcwifi", false)) {
+        Serial.println("Configuration storage unavailable.");
+        return;
+    }
+
+    adminSetupRequired =
+        prefs.getString("adminPass", "").isEmpty();
+
+    prefs.end();
+
     WiFi.mode(WIFI_AP_STA);
 
     WiFi.softAPConfig(
@@ -505,7 +577,58 @@ void startPortal() {
     dnsServer.start(53, "*", apIP);
 
     server.on("/", HTTP_GET, []() {
-        server.send_P(200, "text/html", PAGE);
+        if (server.client().localIP() != apIP) {
+            server.send(403, "text/plain", "Setup AP access only");
+            return;
+        }
+
+        String page = FPSTR(PAGE);
+
+        if (adminSetupRequired) {
+            page.replace(
+                "<!-- ADMIN_SETUP_FIELDS -->",
+                R"ADMIN(
+<hr style="margin-top:24px;border:0;border-top:1px solid #ddd">
+
+<h3>Administrator Account</h3>
+
+<p>Create a password to manage your FerroCave device.</p>
+
+<label>Username</label>
+<input value="admin" readonly>
+
+<label>Create Administrator Password</label>
+<input id="adminPassword"
+       name="adminPassword"
+       type="password"
+       minlength="12"
+       maxlength="64"
+       autocomplete="new-password"
+       required>
+
+<label>Confirm Administrator Password</label>
+<input id="adminConfirm"
+       name="adminConfirm"
+       type="password"
+       minlength="12"
+       maxlength="64"
+       autocomplete="new-password"
+       required>
+
+<p style="font-size:13px;color:#64748b">
+Use at least 12 characters. Keep your password safe.
+</p>
+)ADMIN"
+            );
+        } else {
+            page.replace(
+                "<!-- ADMIN_SETUP_FIELDS -->",
+                "<p>Existing administrator password will be preserved.</p>"
+            );
+        }
+
+        server.sendHeader("Cache-Control", "no-store");
+        server.send(200, "text/html", page);
     });
 
     server.on("/scan", HTTP_GET, handleScan);
@@ -524,7 +647,7 @@ void startPortal() {
     server.begin();
     portalActive = true;
 
-    Serial.println("FerroCave Setup V3.7.1a started!");
+    Serial.println("FerroCave Setup V3.7.1c started!");
     Serial.println("Setup IP: 192.168.4.1");
     Serial.println("Setup SSID: " + AP_SSID);
     Serial.println("Setup password: " + AP_PASSWORD);
@@ -533,10 +656,37 @@ void startPortal() {
 void checkConnection() {
     if (!connecting) return;
 
-    if (WiFi.status() == WL_CONNECTED) {
+    if (WiFi.status() == WL_CONNECTED &&
+        WiFi.SSID() == pendingSSID &&
+        WiFi.localIP() != IPAddress(0, 0, 0, 0)) {
         connecting = false;
 
         if (!prefs.begin("fcwifi", false)) {
+            pendingPassword = "";
+            pendingAdminPassword = "";
+            connectionStatus = "failed";
+            WiFi.disconnect();
+            return;
+        }
+
+        bool adminSaved = true;
+
+        if (adminSetupRequired) {
+            adminSaved =
+                prefs.getString("adminPass", "").isEmpty() &&
+                !pendingAdminPassword.isEmpty() &&
+                prefs.putString(
+                    "adminPass", pendingAdminPassword
+                ) > 0 &&
+                prefs.getString("adminPass", "") ==
+                    pendingAdminPassword;
+        }
+
+        if (!adminSaved) {
+            prefs.end();
+            pendingAdminPassword = "";
+            pendingPassword = "";
+        pendingAdminPassword = "";
             connectionStatus = "failed";
             WiFi.disconnect();
             return;
@@ -553,6 +703,7 @@ void checkConnection() {
 
         prefs.end();
         pendingPassword = "";
+        pendingAdminPassword = "";
 
         if (!saved) {
             connectionStatus = "failed";
@@ -560,6 +711,7 @@ void checkConnection() {
             return;
         }
 
+        adminSetupRequired = false;
         connectionStatus = "connected";
 
         Serial.println("Wi-Fi connected successfully!");
@@ -576,6 +728,7 @@ void checkConnection() {
 
         WiFi.disconnect();
         pendingPassword = "";
+        pendingAdminPassword = "";
 
         Serial.println("Wi-Fi connection failed.");
         Serial.println("Setup portal remains available.");
@@ -728,30 +881,23 @@ String randomToken() {
 }
 
 bool loadAdminPassword() {
-    if (!prefs.begin("fcwifi", false)) {
+    if (!prefs.begin("fcwifi", true)) {
         return false;
     }
 
     adminPassword = prefs.getString("adminPass", "");
 
+    prefs.end();
+
     if (adminPassword.isEmpty()) {
-        adminPassword = randomToken();
-
-        if (prefs.putString("adminPass", adminPassword) == 0) {
-            prefs.end();
-            adminPassword = "";
-            return false;
-        }
-
-        Serial.println("Administrator username: admin");
-        Serial.println("Administrator password: " + adminPassword);
+        return false;
     }
 
-    prefs.end();
     actionToken = randomToken();
 
     return true;
 }
+
 
 bool requireAdmin() {
     if (managementServer.authenticate(
@@ -799,7 +945,7 @@ footer{text-align:center;color:#64748b;font-size:12px;margin-top:24px}
 <body>
 <div class="card">
 <h1>FerroCave</h1>
-<p class="subtitle">Device Management V3.7.1a</p>
+<p class="subtitle">Device Management V3.7.1c</p>
 <div class="grid">
 )HTML";
 
@@ -812,7 +958,7 @@ footer{text-align:center;color:#64748b;font-size:12px;margin-top:24px}
     };
 
     tile("Status", "Online");
-    tile("Firmware", "V3.7.1a");
+    tile("Firmware", "V3.7.1c");
     tile("Device ID", deviceID);
     tile("Setup network", AP_SSID);
     tile("Wi-Fi network", WiFi.SSID());
@@ -1146,6 +1292,9 @@ void checkManagement() {
 
     if (!managementActive) {
         if (adminPassword.isEmpty() && !loadAdminPassword()) {
+            recoveryEnabled = false;
+            recoveryPortal = false;
+            startPortal();
             return;
         }
 
@@ -1159,7 +1308,7 @@ void checkManagement() {
     managementServer.handleClient();
 }
 
-// V3.7.1aa - Customer-friendly setup credentials
+// V3.7.1c - Customer-friendly setup credentials
 
 const char SETUP_ALPHABET[] =
     "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
@@ -1263,7 +1412,7 @@ void setup() {
     pinMode(BOOT_BUTTON_PIN, INPUT_PULLUP);
     delay(2000);
 
-    Serial.println("\nFerroCave Wi-Fi Setup V3.7.1a");
+    Serial.println("\nFerroCave Wi-Fi Setup V3.7.1c");
 
     identityReady = initializeDeviceIdentity();
 
