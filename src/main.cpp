@@ -18,13 +18,13 @@ WebServer server(80);
 DNSServer dnsServer;
 Preferences prefs;
 
-// V3.7.3a - Device management
+// V3.7.3c - Device management
 WebServer managementServer(80);
 bool managementActive = false;
 String adminPassword;
 String actionToken;
 
-// V3.7.3a - Advanced management
+// V3.7.3c - Advanced management
 bool migrationPending = false;
 bool migrationStarted = false;
 unsigned long migrationAt = 0;
@@ -53,7 +53,7 @@ unsigned long buttonPressedAt = 0;
 
 bool portalActive = false;
 
-// V3.7.3a - Portal lifecycle management
+// V3.7.3c - Portal lifecycle management
 
 enum class PortalMode {
     Initial,
@@ -72,6 +72,32 @@ unsigned long portalTimeoutMs = INITIAL_PORTAL_MS;
 
 bool recoveryPortalSuppressed = false;
 bool portalRoutesRegistered = false;
+
+// V3.7.3c - Setup API security
+
+String setupSessionToken;
+String randomToken();
+
+const uint8_t MAX_SETUP_CLIENTS = 8;
+const uint16_t SETUP_REQUEST_LIMIT = 120;
+const uint8_t SETUP_SAVE_LIMIT = 5;
+
+const unsigned long SETUP_WINDOW_MS = 60000;
+const unsigned long SCAN_COOLDOWN_MS = 5000;
+
+unsigned long lastSetupScanAt = 0;
+bool setupScanStarted = false;
+
+struct SetupClient {
+    bool used = false;
+    IPAddress ip;
+    uint16_t requests = 0;
+    uint8_t saves = 0;
+    unsigned long windowStarted = 0;
+    unsigned long lastSeen = 0;
+};
+
+SetupClient setupClients[MAX_SETUP_CLIENTS];
 
 // V3.2 - Automatic Wi-Fi recovery
 const unsigned long WIFI_RETRY_MS = 10000;
@@ -115,6 +141,45 @@ button{background:#0d9488;color:white;border:0;cursor:pointer}
 .check{display:flex;align-items:center;font-weight:normal}
 .check input{width:auto;margin-right:8px}
 #status{padding:12px;margin-top:15px;background:#f1f5f9;border-radius:8px;white-space:pre-wrap}
+.session-box{
+    background:#f1f5f9;
+    border-radius:12px;
+    padding:16px;
+    margin:20px 0;
+    text-align:center
+}
+.session-label{
+    font-size:13px;
+    color:#64748b
+}
+.session-time{
+    font-size:32px;
+    font-weight:bold;
+    font-variant-numeric:tabular-nums;
+    color:#0d9488;
+    margin:8px 0
+}
+.session-track{
+    height:7px;
+    background:#dbe4ea;
+    border-radius:8px;
+    overflow:hidden
+}
+.session-bar{
+    height:100%;
+    width:100%;
+    background:#0d9488;
+    transition:width .3s linear
+}
+.session-message{
+    font-size:12px;
+    margin-top:10px;
+    line-height:1.5
+}
+button:disabled{
+    opacity:.5;
+    cursor:not-allowed
+}
 footer{text-align:center;color:#64748b;font-size:12px;margin-top:24px}
 </style>
 </head>
@@ -123,7 +188,30 @@ footer{text-align:center;color:#64748b;font-size:12px;margin-top:24px}
 <h1>FerroCave</h1>
 <p class="subtitle">Smart Device Configuration</p>
 
+<div class="session-box">
+
+    <div class="session-label">
+        Setup session expires in
+    </div>
+
+    <div id="sessionTime" class="session-time">
+        --:--
+    </div>
+
+    <div class="session-track">
+        <div id="sessionBar" class="session-bar"></div>
+    </div>
+
+    <div id="sessionMessage" class="session-message">
+        Complete your configuration before time expires.
+    </div>
+
+</div>
+
 <form id="config">
+<input type="hidden"
+       name="setupToken"
+       value="__SETUP_SESSION_TOKEN__">
 
 <label>Available Wi-Fi Networks</label>
 <select id="networks">
@@ -156,7 +244,7 @@ Show password
 
 <div id="status">Ready</div>
 
-<footer>FerroCave Technologies | Wi-Fi Setup V3.7.3a</footer>
+<footer>FerroCave Technologies | Wi-Fi Setup V3.7.3c</footer>
 </div>
 
 <script>
@@ -164,6 +252,177 @@ const networks = document.getElementById('networks');
 const ssid = document.getElementById('ssid');
 const statusBox = document.getElementById('status');
 const saveButton = document.getElementById('save');
+
+// V3.7.3c - Setup countdown
+
+const sessionTime =
+    document.getElementById('sessionTime');
+
+const sessionBar =
+    document.getElementById('sessionBar');
+
+const sessionMessage =
+    document.getElementById('sessionMessage');
+
+let totalSeconds = __PORTAL_DURATION__;
+
+let deadline =
+    performance.now() + __PORTAL_REMAINING__ * 1000;
+
+let setupBusy = false;
+let submitting = false;
+let sessionExpired = false;
+let syncRunning = false;
+let sessionUnavailable = false;
+
+
+function renderCountdown() {
+
+    const remaining = Math.max(
+        0,
+        Math.ceil(
+            (deadline - performance.now()) / 1000
+        )
+    );
+
+    sessionExpired = remaining === 0;
+
+    const minutes = Math.floor(remaining / 60);
+    const seconds = remaining % 60;
+
+    sessionTime.textContent =
+        String(minutes).padStart(2, '0') + ':' +
+        String(seconds).padStart(2, '0');
+
+    const color = remaining < 30
+        ? '#dc2626'
+        : remaining <= 120
+            ? '#d97706'
+            : '#0d9488';
+
+    sessionTime.style.color = color;
+    sessionBar.style.background = color;
+
+    sessionBar.style.width =
+        Math.min(
+            100,
+            remaining / Math.max(1, totalSeconds) * 100
+        ) + '%';
+
+    if (setupBusy || submitting) {
+
+        sessionTime.textContent =
+            'Completing setup...';
+
+        sessionTime.style.color = '#0d9488';
+
+        sessionMessage.textContent =
+            'Please wait while your configuration is processed.';
+
+    } else if (sessionExpired) {
+
+        sessionMessage.textContent =
+            'Session expired. Hold BOOT for 5 seconds and release to reopen setup.';
+
+    } else if (sessionUnavailable) {
+
+        sessionMessage.textContent =
+            'Unable to verify setup session. Reconnect to the setup network.';
+
+    } else if (remaining < 30) {
+
+        sessionMessage.textContent =
+            'Setup session is about to expire.';
+
+    } else if (remaining <= 120) {
+
+        sessionMessage.textContent =
+            'Please complete your configuration soon.';
+
+    } else {
+
+        sessionMessage.textContent =
+            'Complete your configuration before time expires.';
+    }
+
+    saveButton.disabled =
+        setupBusy ||
+        submitting ||
+        sessionExpired ||
+        sessionUnavailable;
+}
+
+
+function applyPortalStatus(data) {
+
+    if (typeof data.remainingSeconds === 'number') {
+
+        deadline =
+            performance.now() +
+            data.remainingSeconds * 1000;
+    }
+
+    if (typeof data.timeoutSeconds === 'number') {
+
+        totalSeconds = data.timeoutSeconds;
+    }
+
+    setupBusy = data.busy === true;
+    sessionUnavailable = false;
+
+    renderCountdown();
+}
+
+
+async function syncPortalTimer() {
+
+    if (syncRunning || submitting) return;
+
+    syncRunning = true;
+
+    try {
+
+        const response = await fetch('/status', {
+            cache: 'no-store'
+        });
+
+        if (response.status === 429) return;
+
+        if (!response.ok) {
+
+            throw new Error('Setup unavailable');
+        }
+
+        const data = await response.json();
+
+        if (!submitting) {
+            applyPortalStatus(data);
+        }
+
+    } catch(e) {
+
+        sessionUnavailable = true;
+        renderCountdown();
+
+    } finally {
+
+        syncRunning = false;
+    }
+}
+
+
+renderCountdown();
+
+setInterval(renderCountdown, 1000);
+setInterval(syncPortalTimer, 15000);
+
+document.addEventListener('visibilitychange', () => {
+
+    if (!document.hidden) {
+
+        syncPortalTimer();
+    }
+});
 
 networks.onchange = () => {
     ssid.value = networks.value;
@@ -184,7 +443,28 @@ function togglePassword(el) {
 async function scan() {
     networks.replaceChildren(new Option('Scanning...', ''));
     try {
-        const response = await fetch('/scan');
+        const response = await fetch('/scan', {
+            cache: 'no-store'
+        });
+
+        if (response.status === 429) {
+
+            const seconds = Math.max(
+                1,
+                Number(response.headers.get('Retry-After')) || 5
+            );
+
+            statusBox.textContent =
+                'Scan temporarily limited. Retrying shortly...';
+
+            setTimeout(scan, seconds * 1000);
+            return;
+        }
+
+        if (!response.ok) {
+            throw new Error(await response.text());
+        }
+
         const data = await response.json();
 
         if (data.scanning) {
@@ -211,6 +491,16 @@ async function scan() {
 document.getElementById('config').onsubmit = async e => {
     e.preventDefault();
 
+    renderCountdown();
+
+    if (sessionExpired ||
+        sessionUnavailable ||
+        submitting ||
+        setupBusy) {
+
+        return;
+    }
+
     const admin = document.getElementById('adminPassword');
     const confirm = document.getElementById('adminConfirm');
 
@@ -228,7 +518,10 @@ document.getElementById('config').onsubmit = async e => {
             return;
         }
     }
-    saveButton.disabled = true;
+    submitting = true;
+
+    renderCountdown();
+
     statusBox.textContent = 'Connecting to Wi-Fi...';
 
     try {
@@ -241,17 +534,49 @@ document.getElementById('config').onsubmit = async e => {
             throw new Error(await response.text());
         }
 
+        submitting = false;
+        setupBusy = true;
+
+        renderCountdown();
+
         checkStatus();
+
     } catch(e) {
-        statusBox.textContent = 'Error: ' + e.message;
-        saveButton.disabled = false;
+
+        submitting = false;
+        setupBusy = false;
+
+        statusBox.textContent =
+            'Error: ' + e.message;
+
+        renderCountdown();
     }
 };
 
 async function checkStatus() {
     try {
-        const response = await fetch('/status');
+        const response = await fetch('/status', {
+            cache: 'no-store'
+        });
+
+        if (response.status === 429) {
+
+            const seconds = Math.max(
+                1,
+                Number(response.headers.get('Retry-After')) || 5
+            );
+
+            setTimeout(checkStatus, seconds * 1000);
+            return;
+        }
+
+        if (!response.ok) {
+            throw new Error(await response.text());
+        }
+
         const data = await response.json();
+
+        applyPortalStatus(data);
 
         if (data.status === 'connected') {
             statusBox.textContent =
@@ -260,14 +585,23 @@ async function checkStatus() {
         } else if (data.status === 'failed') {
             statusBox.textContent =
                 'Connection failed. Check your Wi-Fi details.';
-            saveButton.disabled = false;
+
+            submitting = false;
+            setupBusy = false;
+
+            renderCountdown();
         } else {
             setTimeout(checkStatus, 1500);
         }
     } catch(e) {
         statusBox.textContent =
-            'Connection interrupted. Check the serial monitor.';
-        saveButton.disabled = false;
+            'Connection interrupted. Reconnect to the setup network.';
+
+        submitting = false;
+        setupBusy = false;
+        sessionUnavailable = true;
+
+        renderCountdown();
     }
 }
 
@@ -417,11 +751,162 @@ bool connectSavedWiFi() {
     return false;
 }
 
-void handleScan() {
-    if (server.client().localIP() != apIP) {
-        server.send(403, "text/plain", "Setup AP access only");
-        return;
+void resetSetupSecurity() {
+
+    setupSessionToken = "";
+    setupScanStarted = false;
+    lastSetupScanAt = 0;
+
+    for (auto& client : setupClients) {
+        client = SetupClient();
     }
+}
+
+SetupClient* getSetupClient(IPAddress ip) {
+
+    unsigned long now = millis();
+
+    SetupClient* available = nullptr;
+
+    for (auto& client : setupClients) {
+
+        if (client.used && client.ip == ip) {
+
+            client.lastSeen = now;
+            return &client;
+        }
+
+        if (!client.used ||
+            now - client.lastSeen >= SETUP_WINDOW_MS) {
+
+            if (!available) available = &client;
+        }
+    }
+
+    if (!available) return nullptr;
+
+    *available = SetupClient();
+
+    available->used = true;
+    available->ip = ip;
+    available->windowStarted = now;
+    available->lastSeen = now;
+
+    return available;
+}
+
+void sendSetupRateLimited(
+    unsigned long seconds,
+    const char* message
+) {
+
+    server.sendHeader(
+        "Retry-After", String(seconds)
+    );
+
+    server.sendHeader(
+        "Cache-Control", "no-store"
+    );
+
+    server.send(
+        429, "text/plain", message
+    );
+}
+
+bool authorizeSetupRequest(
+    bool configurationSave = false
+) {
+
+    if (!portalActive ||
+        server.client().localIP() != apIP) {
+
+        server.send(
+            403, "text/plain",
+            "Setup AP access only"
+        );
+
+        return false;
+    }
+
+    server.sendHeader(
+        "Cache-Control", "no-store"
+    );
+
+    IPAddress ip = server.client().remoteIP();
+
+    SetupClient* client = getSetupClient(ip);
+
+    if (!client) {
+
+        sendSetupRateLimited(
+            60, "Setup client limit reached"
+        );
+
+        return false;
+    }
+
+    unsigned long now = millis();
+
+    if (now - client->windowStarted >=
+        SETUP_WINDOW_MS) {
+
+        client->windowStarted = now;
+        client->requests = 0;
+        client->saves = 0;
+    }
+
+    unsigned long remaining =
+        SETUP_WINDOW_MS -
+        (now - client->windowStarted);
+
+    if (client->requests >=
+        SETUP_REQUEST_LIMIT) {
+
+        sendSetupRateLimited(
+            (remaining + 999) / 1000,
+            "Setup request limit exceeded"
+        );
+
+        return false;
+    }
+
+    client->requests++;
+
+    if (!configurationSave) return true;
+
+    if (client->saves >= SETUP_SAVE_LIMIT) {
+
+        sendSetupRateLimited(
+            (remaining + 999) / 1000,
+            "Too many configuration attempts"
+        );
+
+        return false;
+    }
+
+    client->saves++;
+
+    if (setupSessionToken.isEmpty() ||
+        server.arg("setupToken") != setupSessionToken) {
+
+        Serial.println(
+            "[PORTAL SECURITY] Invalid session token from " +
+            ip.toString()
+        );
+
+        server.send(
+            403, "text/plain",
+            "Invalid setup session. Reload setup page."
+        );
+
+        return false;
+    }
+
+    return true;
+}
+
+void handleScan() {
+    if (!authorizeSetupRequest()) return;
 
     if (connecting || restartPending) {
         server.send(409, "application/json",
@@ -432,6 +917,27 @@ void handleScan() {
     int count = WiFi.scanComplete();
 
     if (count == WIFI_SCAN_FAILED) {
+
+        unsigned long now = millis();
+
+        if (setupScanStarted &&
+            now - lastSetupScanAt < SCAN_COOLDOWN_MS) {
+
+            unsigned long remaining =
+                SCAN_COOLDOWN_MS -
+                (now - lastSetupScanAt);
+
+            sendSetupRateLimited(
+                (remaining + 999) / 1000,
+                "Please wait before scanning again"
+            );
+
+            return;
+        }
+
+        setupScanStarted = true;
+        lastSetupScanAt = now;
+
         WiFi.scanNetworks(true);
         server.send(200, "application/json",
                     "{\"scanning\":true}");
@@ -466,8 +972,16 @@ void handleScan() {
 }
 
 void handleSave() {
-    if (server.client().localIP() != apIP) {
-        server.send(403, "text/plain", "Setup AP access only");
+    if (!authorizeSetupRequest(true)) return;
+
+    if (millis() - portalStartedAt >= portalTimeoutMs) {
+
+        server.send(
+            410,
+            "text/plain",
+            "Setup session expired. Reopen setup using BOOT."
+        );
+
         return;
     }
 
@@ -539,17 +1053,39 @@ void handleSave() {
     Serial.println("Testing Wi-Fi: " + pendingSSID);
 }
 
-void handleStatus() {
-    if (server.client().localIP() != apIP) {
-        server.send(403, "text/plain", "Setup AP access only");
-        return;
+unsigned long portalRemainingSeconds() {
+
+    unsigned long elapsed =
+        millis() - portalStartedAt;
+
+    if (!portalActive ||
+        elapsed >= portalTimeoutMs) {
+
+        return 0;
     }
+
+    return (portalTimeoutMs - elapsed + 999) / 1000;
+}
+
+void handleStatus() {
+    if (!authorizeSetupRequest()) return;
 
     String json = "{\"status\":\"";
     json += connectionStatus;
     json += "\",\"ip\":\"";
     json += WiFi.localIP().toString();
-    json += "\"}";
+
+    json += "\",\"remainingSeconds\":";
+    json += String(portalRemainingSeconds());
+
+    json += ",\"timeoutSeconds\":";
+    json += String(portalTimeoutMs / 1000);
+
+    json += ",\"busy\":";
+    json += (connecting || restartPending)
+        ? "true" : "false";
+
+    json += "}";
 
     server.send(200, "application/json", json);
 }
@@ -596,17 +1132,60 @@ void startPortal(
         return;
     }
 
+    resetSetupSecurity();
+
+    setupSessionToken = randomToken();
+
+    if (setupSessionToken.length() != 24) {
+
+        resetSetupSecurity();
+
+        WiFi.softAPdisconnect(true);
+        WiFi.mode(WIFI_STA);
+
+        Serial.println(
+            "[PORTAL SECURITY] Session initialization failed."
+        );
+
+        return;
+    }
+
+    Serial.println(
+        "[PORTAL SECURITY] New setup session initialized."
+    );
+
     dnsServer.start(53, "*", apIP);
 
     if (!portalRoutesRegistered) {
 
     server.on("/", HTTP_GET, []() {
-        if (server.client().localIP() != apIP) {
-            server.send(403, "text/plain", "Setup AP access only");
-            return;
-        }
+
+        if (!authorizeSetupRequest()) return;
 
         String page = FPSTR(PAGE);
+
+        page.replace(
+            "__PORTAL_REMAINING__",
+            String(portalRemainingSeconds())
+        );
+
+        page.replace(
+            "__PORTAL_DURATION__",
+            String(portalTimeoutMs / 1000)
+        );
+
+        page.replace(
+            "__SETUP_SESSION_TOKEN__",
+            setupSessionToken
+        );
+
+        server.sendHeader(
+            "X-Frame-Options", "DENY"
+        );
+
+        server.sendHeader(
+            "Referrer-Policy", "no-referrer"
+        );
 
         if (adminSetupRequired) {
             page.replace(
@@ -660,6 +1239,9 @@ Use at least 12 characters. Keep your password safe.
     server.on("/status", HTTP_GET, handleStatus);
 
     server.onNotFound([]() {
+
+        if (!authorizeSetupRequest()) return;
+
         server.sendHeader(
             "Location",
             "http://192.168.4.1/",
@@ -698,7 +1280,7 @@ Use at least 12 characters. Keep your password safe.
     );
     Serial.println();
 
-    Serial.println("FerroCave Setup V3.7.3a started!");
+    Serial.println("FerroCave Setup V3.7.3c started!");
     Serial.println("Setup IP: 192.168.4.1");
     Serial.println("Setup SSID: " + AP_SSID);
     #if defined(FERROCAVE_DEV_MODE)
@@ -866,6 +1448,12 @@ void closeSetupPortal() {
 
     if (!portalActive) return;
 
+    resetSetupSecurity();
+
+    Serial.println(
+        "[PORTAL SECURITY] Setup session invalidated."
+    );
+
     dnsServer.stop();
     server.stop();
 
@@ -1020,7 +1608,7 @@ bool loadAdminPassword() {
 }
 
 
-// V3.7.3a - Login and API security
+// V3.7.3c - Login and API security
 
 const uint8_t MAX_SECURITY_CLIENTS = 16;
 const uint8_t MAX_LOGIN_FAILURES = 5;
@@ -1270,7 +1858,7 @@ footer{text-align:center;color:#64748b;font-size:12px;margin-top:24px}
 <body>
 <div class="card">
 <h1>FerroCave</h1>
-<p class="subtitle">Device Management V3.7.3a</p>
+<p class="subtitle">Device Management V3.7.3c</p>
 <div class="grid">
 )HTML";
 
@@ -1283,7 +1871,7 @@ footer{text-align:center;color:#64748b;font-size:12px;margin-top:24px}
     };
 
     tile("Status", "Online");
-    tile("Firmware", "V3.7.3a");
+    tile("Firmware", "V3.7.3c");
     tile("Device ID", deviceID);
     tile("Setup network", AP_SSID);
     tile("Wi-Fi network", WiFi.SSID());
@@ -1642,7 +2230,7 @@ void checkManagement() {
     managementServer.handleClient();
 }
 
-// V3.7.3a - Customer-friendly setup credentials
+// V3.7.3c - Customer-friendly setup credentials
 
 const char SETUP_ALPHABET[] =
     "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
@@ -1746,7 +2334,7 @@ void setup() {
     pinMode(BOOT_BUTTON_PIN, INPUT_PULLUP);
     delay(2000);
 
-    Serial.println("\nFerroCave Wi-Fi Setup V3.7.3a");
+    Serial.println("\nFerroCave Wi-Fi Setup V3.7.3c");
 
     identityReady = initializeDeviceIdentity();
 
