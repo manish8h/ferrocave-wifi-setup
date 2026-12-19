@@ -18,13 +18,13 @@ WebServer server(80);
 DNSServer dnsServer;
 Preferences prefs;
 
-// V3.7.2 - Device management
+// V3.7.3a - Device management
 WebServer managementServer(80);
 bool managementActive = false;
 String adminPassword;
 String actionToken;
 
-// V3.7.2 - Advanced management
+// V3.7.3a - Advanced management
 bool migrationPending = false;
 bool migrationStarted = false;
 unsigned long migrationAt = 0;
@@ -52,6 +52,26 @@ unsigned long buttonPressedAt = 0;
 
 
 bool portalActive = false;
+
+// V3.7.3a - Portal lifecycle management
+
+enum class PortalMode {
+    Initial,
+    Manual,
+    Recovery
+};
+
+PortalMode portalMode = PortalMode::Initial;
+
+const unsigned long INITIAL_PORTAL_MS = 900000;
+const unsigned long MANUAL_PORTAL_MS = 600000;
+const unsigned long RECOVERY_PORTAL_MS = 600000;
+
+unsigned long portalStartedAt = 0;
+unsigned long portalTimeoutMs = INITIAL_PORTAL_MS;
+
+bool recoveryPortalSuppressed = false;
+bool portalRoutesRegistered = false;
 
 // V3.2 - Automatic Wi-Fi recovery
 const unsigned long WIFI_RETRY_MS = 10000;
@@ -136,7 +156,7 @@ Show password
 
 <div id="status">Ready</div>
 
-<footer>FerroCave Technologies | Wi-Fi Setup V3.7.2</footer>
+<footer>FerroCave Technologies | Wi-Fi Setup V3.7.3a</footer>
 </div>
 
 <script>
@@ -541,7 +561,9 @@ void stopManagement() {
     managementActive = false;
 }
 
-void startPortal() {
+void startPortal(
+    PortalMode mode = PortalMode::Initial
+) {
     if (!identityReady) {
         Serial.println("Device identity unavailable.");
         return;
@@ -575,6 +597,8 @@ void startPortal() {
     }
 
     dnsServer.start(53, "*", apIP);
+
+    if (!portalRoutesRegistered) {
 
     server.on("/", HTTP_GET, []() {
         if (server.client().localIP() != apIP) {
@@ -644,10 +668,37 @@ Use at least 12 characters. Keep your password safe.
         server.send(302, "text/plain", "");
     });
 
+    portalRoutesRegistered = true;
+    }
+
     server.begin();
+
+    portalMode = mode;
+    portalStartedAt = millis();
+
+    switch (portalMode) {
+        case PortalMode::Manual:
+            portalTimeoutMs = MANUAL_PORTAL_MS;
+            break;
+
+        case PortalMode::Recovery:
+            portalTimeoutMs = RECOVERY_PORTAL_MS;
+            break;
+
+        default:
+            portalTimeoutMs = INITIAL_PORTAL_MS;
+            break;
+    }
+
     portalActive = true;
 
-    Serial.println("FerroCave Setup V3.7.2 started!");
+    Serial.printf(
+        "[PORTAL] Timeout configured: %lu seconds",
+        portalTimeoutMs / 1000
+    );
+    Serial.println();
+
+    Serial.println("FerroCave Setup V3.7.3a started!");
     Serial.println("Setup IP: 192.168.4.1");
     Serial.println("Setup SSID: " + AP_SSID);
     #if defined(FERROCAVE_DEV_MODE)
@@ -811,6 +862,77 @@ void checkBootButton() {
     ESP.restart();
 }
 
+void closeSetupPortal() {
+
+    if (!portalActive) return;
+
+    dnsServer.stop();
+    server.stop();
+
+    WiFi.scanDelete();
+    WiFi.softAPdisconnect(true);
+    WiFi.mode(WIFI_STA);
+
+    portalActive = false;
+    recoveryPortal = false;
+
+    pendingPassword = "";
+    pendingAdminPassword = "";
+
+    Serial.println("[PORTAL] Setup portal closed.");
+}
+
+void checkPortalTimeout() {
+
+    if (!portalActive ||
+        connecting ||
+        restartPending) {
+
+        return;
+    }
+
+    if (millis() - portalStartedAt <
+        portalTimeoutMs) {
+
+        return;
+    }
+
+    PortalMode expiredMode = portalMode;
+
+    Serial.println("[PORTAL] Setup timeout reached.");
+
+    if (expiredMode == PortalMode::Recovery) {
+
+        recoveryPortalSuppressed = true;
+        closeSetupPortal();
+
+        Serial.println(
+            "[PORTAL] Background Wi-Fi recovery continues."
+        );
+
+        return;
+    }
+
+    closeSetupPortal();
+
+    if (expiredMode == PortalMode::Manual) {
+
+        Serial.println(
+            "[PORTAL] Restoring saved configuration."
+        );
+
+        ESP.restart();
+        return;
+    }
+
+    // No saved configuration: wait for physical setup.
+    recoveryEnabled = false;
+
+    Serial.println(
+        "[PORTAL] Hold BOOT for 5 seconds to reopen setup."
+    );
+}
+
 void checkWiFiRecovery() {
     if (!recoveryEnabled || connecting || restartPending || migrationPending) {
         return;
@@ -819,6 +941,9 @@ void checkWiFiRecovery() {
     unsigned long now = millis();
 
     if (WiFi.status() == WL_CONNECTED) {
+
+        recoveryPortalSuppressed = false;
+
         if (wifiDisconnected) {
             wifiDisconnected = false;
 
@@ -828,14 +953,7 @@ void checkWiFiRecovery() {
         }
 
         if (recoveryPortal) {
-            dnsServer.stop();
-            server.stop();
-
-            WiFi.softAPdisconnect(true);
-            WiFi.mode(WIFI_STA);
-
-            portalActive = false;
-            recoveryPortal = false;
+            closeSetupPortal();
 
             Serial.println("Recovery portal closed.");
         }
@@ -862,11 +980,12 @@ void checkWiFiRecovery() {
     }
 
     if (!portalActive &&
+        !recoveryPortalSuppressed &&
         now - disconnectedAt >= WIFI_PORTAL_MS) {
 
         Serial.println("Starting Wi-Fi recovery portal.");
 
-        startPortal();
+        startPortal(PortalMode::Recovery);
         recoveryPortal = portalActive;
     }
 }
@@ -901,7 +1020,7 @@ bool loadAdminPassword() {
 }
 
 
-// V3.7.2 - Login and API security
+// V3.7.3a - Login and API security
 
 const uint8_t MAX_SECURITY_CLIENTS = 16;
 const uint8_t MAX_LOGIN_FAILURES = 5;
@@ -1151,7 +1270,7 @@ footer{text-align:center;color:#64748b;font-size:12px;margin-top:24px}
 <body>
 <div class="card">
 <h1>FerroCave</h1>
-<p class="subtitle">Device Management V3.7.2</p>
+<p class="subtitle">Device Management V3.7.3a</p>
 <div class="grid">
 )HTML";
 
@@ -1164,7 +1283,7 @@ footer{text-align:center;color:#64748b;font-size:12px;margin-top:24px}
     };
 
     tile("Status", "Online");
-    tile("Firmware", "V3.7.2");
+    tile("Firmware", "V3.7.3a");
     tile("Device ID", deviceID);
     tile("Setup network", AP_SSID);
     tile("Wi-Fi network", WiFi.SSID());
@@ -1523,7 +1642,7 @@ void checkManagement() {
     managementServer.handleClient();
 }
 
-// V3.7.2 - Customer-friendly setup credentials
+// V3.7.3a - Customer-friendly setup credentials
 
 const char SETUP_ALPHABET[] =
     "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
@@ -1627,7 +1746,7 @@ void setup() {
     pinMode(BOOT_BUTTON_PIN, INPUT_PULLUP);
     delay(2000);
 
-    Serial.println("\nFerroCave Wi-Fi Setup V3.7.2");
+    Serial.println("\nFerroCave Wi-Fi Setup V3.7.3a");
 
     identityReady = initializeDeviceIdentity();
 
@@ -1644,7 +1763,7 @@ void setup() {
     WiFi.setAutoReconnect(true);
 
     if (consumeSetupRequest()) {
-        startPortal();
+        startPortal(PortalMode::Manual);
     } else if (connectSavedWiFi()) {
         recoveryEnabled = true;
     } else {
@@ -1658,6 +1777,9 @@ void setup() {
             if (!ssid.isEmpty() && portalActive) {
                 recoveryEnabled = true;
                 recoveryPortal = true;
+                portalMode = PortalMode::Recovery;
+                portalTimeoutMs = RECOVERY_PORTAL_MS;
+
                 WiFi.begin(ssid.c_str(), password.c_str());
             }
         }
@@ -1675,6 +1797,7 @@ void loop() {
         dnsServer.processNextRequest();
         server.handleClient();
         checkConnection();
+        checkPortalTimeout();
     }
 
     if (restartPending &&
