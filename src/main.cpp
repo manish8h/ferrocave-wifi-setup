@@ -18,13 +18,13 @@ WebServer server(80);
 DNSServer dnsServer;
 Preferences prefs;
 
-// V3.7.1 - Device management
+// V3.7.1a - Device management
 WebServer managementServer(80);
 bool managementActive = false;
 String adminPassword;
 String actionToken;
 
-// V3.7.1 - Advanced management
+// V3.7.1a - Advanced management
 bool migrationPending = false;
 bool migrationStarted = false;
 unsigned long migrationAt = 0;
@@ -132,7 +132,7 @@ Show password
 
 <div id="status">Ready</div>
 
-<footer>FerroCave Technologies | Wi-Fi Setup V3.7.1</footer>
+<footer>FerroCave Technologies | Wi-Fi Setup V3.7.1a</footer>
 </div>
 
 <script>
@@ -524,7 +524,7 @@ void startPortal() {
     server.begin();
     portalActive = true;
 
-    Serial.println("FerroCave Setup V3.7.1 started!");
+    Serial.println("FerroCave Setup V3.7.1a started!");
     Serial.println("Setup IP: 192.168.4.1");
     Serial.println("Setup SSID: " + AP_SSID);
     Serial.println("Setup password: " + AP_PASSWORD);
@@ -799,7 +799,7 @@ footer{text-align:center;color:#64748b;font-size:12px;margin-top:24px}
 <body>
 <div class="card">
 <h1>FerroCave</h1>
-<p class="subtitle">Device Management V3.7.1</p>
+<p class="subtitle">Device Management V3.7.1a</p>
 <div class="grid">
 )HTML";
 
@@ -812,7 +812,7 @@ footer{text-align:center;color:#64748b;font-size:12px;margin-top:24px}
     };
 
     tile("Status", "Online");
-    tile("Firmware", "V3.7.1");
+    tile("Firmware", "V3.7.1a");
     tile("Device ID", deviceID);
     tile("Setup network", AP_SSID);
     tile("Wi-Fi network", WiFi.SSID());
@@ -1159,6 +1159,50 @@ void checkManagement() {
     managementServer.handleClient();
 }
 
+// V3.7.1aa - Customer-friendly setup credentials
+
+const char SETUP_ALPHABET[] =
+    "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+
+String generateSetupPassword() {
+    String password;
+
+    const uint32_t count = sizeof(SETUP_ALPHABET) - 1;
+    const uint32_t threshold = (0u - count) % count;
+
+    for (int i = 0; i < 12; i++) {
+        if (i == 4 || i == 8) {
+            password += '-';
+        }
+
+        uint32_t value;
+
+        do {
+            value = esp_random();
+        } while (value < threshold);
+
+        password += SETUP_ALPHABET[value % count];
+    }
+
+    return password;
+}
+
+bool validSetupPassword(const String& password) {
+    if (password.length() != 14) return false;
+
+    for (size_t i = 0; i < password.length(); i++) {
+        if (i == 4 || i == 9) {
+            if (password[i] != '-') return false;
+        } else {
+            if (strchr(SETUP_ALPHABET, password[i]) == nullptr) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
 bool initializeDeviceIdentity() {
     uint64_t mac = ESP.getEfuseMac();
 
@@ -1187,8 +1231,8 @@ bool initializeDeviceIdentity() {
 
     AP_PASSWORD = identity.getString("setupPass", "");
 
-    if (AP_PASSWORD.length() != 24) {
-        AP_PASSWORD = randomToken();
+    if (!validSetupPassword(AP_PASSWORD)) {
+        AP_PASSWORD = generateSetupPassword();
 
         size_t written =
             identity.putString("setupPass", AP_PASSWORD);
@@ -1219,7 +1263,7 @@ void setup() {
     pinMode(BOOT_BUTTON_PIN, INPUT_PULLUP);
     delay(2000);
 
-    Serial.println("\nFerroCave Wi-Fi Setup V3.7.1");
+    Serial.println("\nFerroCave Wi-Fi Setup V3.7.1a");
 
     identityReady = initializeDeviceIdentity();
 
