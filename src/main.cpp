@@ -22,13 +22,13 @@ DNSServer dnsServer;
 Preferences prefs;
 FerroCave::ConfigService configService;
 
-// V3.7.4d.2 - Device management
+// V3.7.4d.3a - Device management
 WebServer managementServer(80);
 bool managementActive = false;
 String adminPassword;
 String actionToken;
 
-// V3.7.4d.2 - Advanced management
+// V3.7.4d.3a - Advanced management
 bool migrationPending = false;
 bool migrationStarted = false;
 unsigned long migrationAt = 0;
@@ -57,7 +57,7 @@ unsigned long buttonPressedAt = 0;
 
 bool portalActive = false;
 
-// V3.7.4d.2 - Portal lifecycle management
+// V3.7.4d.3a - Portal lifecycle management
 
 enum class PortalMode {
     Initial,
@@ -77,7 +77,7 @@ unsigned long portalTimeoutMs = INITIAL_PORTAL_MS;
 bool recoveryPortalSuppressed = false;
 bool portalRoutesRegistered = false;
 
-// V3.7.4d.2 - Setup API security
+// V3.7.4d.3a - Setup API security
 
 String setupSessionToken;
 String randomToken();
@@ -248,7 +248,7 @@ Show password
 
 <div id="status">Ready</div>
 
-<footer>FerroCave Technologies | Wi-Fi Setup V3.7.4d.2</footer>
+<footer>FerroCave Technologies | Wi-Fi Setup V3.7.4d.3a</footer>
 </div>
 
 <script>
@@ -257,7 +257,7 @@ const ssid = document.getElementById('ssid');
 const statusBox = document.getElementById('status');
 const saveButton = document.getElementById('save');
 
-// V3.7.4d.2 - Setup countdown
+// V3.7.4d.3a - Setup countdown
 
 const sessionTime =
     document.getElementById('sessionTime');
@@ -1215,7 +1215,7 @@ Use at least 12 characters. Keep your password safe.
     );
     Serial.println();
 
-    Serial.println("FerroCave Setup V3.7.4d.2 started!");
+    Serial.println("FerroCave Setup V3.7.4d.3a started!");
     Serial.println("Setup IP: 192.168.4.1");
     Serial.println("Setup SSID: " + AP_SSID);
     #if defined(FERROCAVE_DEV_MODE)
@@ -1225,7 +1225,7 @@ Use at least 12 characters. Keep your password safe.
 
 void checkConnection() {
 
-    // Configuration writes disabled in V3.7.4d.2.
+    // Configuration writes disabled in V3.7.4d.3a.
 
 }
 
@@ -1470,7 +1470,7 @@ bool loadAdminPassword() {
 }
 
 
-// V3.7.4d.2 - Login and API security
+// V3.7.4d.3a - Login and API security
 
 const uint8_t MAX_SECURITY_CLIENTS = 16;
 const uint8_t MAX_LOGIN_FAILURES = 5;
@@ -1720,7 +1720,7 @@ footer{text-align:center;color:#64748b;font-size:12px;margin-top:24px}
 <body>
 <div class="card">
 <h1>FerroCave</h1>
-<p class="subtitle">Device Management V3.7.4d.2</p>
+<p class="subtitle">Device Management V3.7.4d.3a</p>
 <div class="grid">
 )HTML";
 
@@ -1733,7 +1733,7 @@ footer{text-align:center;color:#64748b;font-size:12px;margin-top:24px}
     };
 
     tile("Status", "Online");
-    tile("Firmware", "V3.7.4d.2");
+    tile("Firmware", "V3.7.4d.3a");
     tile("Device ID", deviceID);
     tile("Setup network", AP_SSID);
     tile("Wi-Fi network", WiFi.SSID());
@@ -1816,7 +1816,7 @@ void scheduleRestart() {
 
 void checkWiFiMigration() {
 
-    // Wi-Fi migration disabled in V3.7.4d.2.
+    // Wi-Fi migration disabled in V3.7.4d.3a.
 
 }
 
@@ -1962,7 +1962,7 @@ void checkManagement() {
     managementServer.handleClient();
 }
 
-// V3.7.4d.2 - Customer-friendly setup credentials
+// V3.7.4d.3a - Customer-friendly setup credentials
 
 const char SETUP_ALPHABET[] =
     "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
@@ -2206,7 +2206,7 @@ void runConfigStoreSelfTest() {
     );
 
 
-    // V3.7.4d.2 - Dual-slot tests
+    // V3.7.4d.3a - Dual-slot tests
 
     Preferences prepare;
 
@@ -2380,7 +2380,7 @@ void runConfigStoreSelfTest() {
     );
 
 
-    // V3.7.4d.2 - Storage safety tests
+    // V3.7.4d.3a - Storage safety tests
 
     DeviceConfig safetyRecord{};
 
@@ -2500,12 +2500,17 @@ void runConfigStoreSelfTest() {
 
 #endif
 
+#if defined(FERROCAVE_DEV_MODE)
+void runConfigServiceSelfTest();
+#endif
+
 void setup() {
     Serial.begin(115200);
 
 #if defined(FERROCAVE_DEV_MODE)
     delay(1000);
     runConfigStoreSelfTest();
+    runConfigServiceSelfTest();
 
     // Legacy migration disabled during live-read testing.
 
@@ -2513,7 +2518,7 @@ void setup() {
     pinMode(BOOT_BUTTON_PIN, INPUT_PULLUP);
     delay(2000);
 
-    Serial.println("\nFerroCave Wi-Fi Setup V3.7.4d.2");
+    Serial.println("\nFerroCave Wi-Fi Setup V3.7.4d.3a");
 
     identityReady = initializeDeviceIdentity();
 

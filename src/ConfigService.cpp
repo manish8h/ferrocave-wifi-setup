@@ -4,37 +4,42 @@
 
 namespace FerroCave {
 
-bool ConfigService::begin() {
+ConfigService::ConfigService(
+    const char* storageNamespace
+) : store(storageNamespace) {
+}
+
+void ConfigService::invalidate() {
 
     initialized = false;
     selectedSlot = '\0';
 
     memset(&config, 0, sizeof(config));
+}
 
-    ConfigStore store("fcconfig");
+bool ConfigService::validateFields(
+    const DeviceConfig& candidate
+) {
 
-    ConfigStatus status = store.inspect(
-        config,
-        &selectedSlot
-    );
+    if (!memchr(candidate.ssid, '\0',
+                sizeof(candidate.ssid)) ||
 
-    if (status != ConfigStatus::Valid) {
+        !memchr(candidate.wifiPassword, '\0',
+                sizeof(candidate.wifiPassword)) ||
 
-        Serial.printf(
-            "[CONFIG SERVICE] Unsafe storage status: %d\n",
-            static_cast<int>(status)
-        );
+        !memchr(candidate.hostname, '\0',
+                sizeof(candidate.hostname)) ||
 
-        memset(&config, 0, sizeof(config));
-        selectedSlot = '\0';
+        !memchr(candidate.adminPassword, '\0',
+                sizeof(candidate.adminPassword))) {
 
         return false;
     }
 
-    size_t ssidLength = strlen(config.ssid);
-    size_t wifiLength = strlen(config.wifiPassword);
-    size_t hostLength = strlen(config.hostname);
-    size_t adminLength = strlen(config.adminPassword);
+    size_t ssidLength = strlen(candidate.ssid);
+    size_t wifiLength = strlen(candidate.wifiPassword);
+    size_t hostLength = strlen(candidate.hostname);
+    size_t adminLength = strlen(candidate.adminPassword);
 
     if (ssidLength == 0 ||
         ssidLength > 32 ||
@@ -45,12 +50,50 @@ bool ConfigService::begin() {
         adminLength < 12 ||
         adminLength > 64) {
 
+        return false;
+    }
+
+    // Hostname validation.
+
+    if (candidate.hostname[0] == '-' ||
+        candidate.hostname[hostLength - 1] == '-') {
+
+        return false;
+    }
+
+    for (size_t i = 0; i < hostLength; i++) {
+
+        char c = candidate.hostname[i];
+
+        bool valid =
+            (c >= 'a' && c <= 'z') ||
+            (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') ||
+            c == '-';
+
+        if (!valid) return false;
+    }
+
+    return true;
+}
+
+bool ConfigService::begin() {
+
+    invalidate();
+
+    ConfigStatus status = store.inspect(
+        config,
+        &selectedSlot
+    );
+
+    if (status != ConfigStatus::Valid ||
+        !validateFields(config)) {
+
         Serial.println(
-            "[CONFIG SERVICE] Invalid configuration fields."
+            "[CONFIG SERVICE] Configuration rejected."
         );
 
-        memset(&config, 0, sizeof(config));
-        selectedSlot = '\0';
+        invalidate();
 
         return false;
     }
@@ -59,10 +102,6 @@ bool ConfigService::begin() {
 
     Serial.println(
         "[CONFIG SERVICE] Configuration loaded."
-    );
-
-    Serial.println(
-        "[CONFIG SERVICE] Source: fcconfig"
     );
 
     Serial.printf(
@@ -76,6 +115,111 @@ bool ConfigService::begin() {
     );
 
     return true;
+}
+
+bool ConfigService::snapshot(
+    DeviceConfig& candidate
+) const {
+
+    if (!initialized) return false;
+
+    candidate = config;
+
+    return true;
+}
+
+CommitResult ConfigService::commit(
+    const DeviceConfig& candidate
+) {
+
+    if (!initialized) {
+        return CommitResult::NotReady;
+    }
+
+    if (candidate.magic != CONFIG_MAGIC ||
+        candidate.schema != CONFIG_SCHEMA ||
+        candidate.recordSize != sizeof(DeviceConfig) ||
+        !validateFields(candidate)) {
+
+        return CommitResult::InvalidCandidate;
+    }
+
+    if (candidate.generation != config.generation) {
+
+        return CommitResult::StaleConfiguration;
+    }
+
+    DeviceConfig current{};
+    char currentSlot = '\0';
+
+    ConfigStatus status = store.inspect(
+        current,
+        &currentSlot
+    );
+
+    if (status != ConfigStatus::Valid) {
+
+        invalidate();
+
+        return CommitResult::UnsafeStorage;
+    }
+
+    if (currentSlot != selectedSlot ||
+        memcmp(&current, &config, sizeof(config)) != 0) {
+
+        invalidate();
+
+        return CommitResult::StaleConfiguration;
+    }
+
+    DeviceConfig expected = candidate;
+
+    expected.generation = current.generation + 1U;
+
+    ConfigStore::seal(expected);
+
+    char expectedSlot =
+        currentSlot == 'A' ? 'B' : 'A';
+
+    if (!store.save(candidate)) {
+
+        // A failed return does not guarantee
+        // that persistent storage was unchanged.
+
+        invalidate();
+
+        return CommitResult::VerificationFailed;
+    }
+
+    DeviceConfig verified{};
+    char verifiedSlot = '\0';
+
+    status = store.inspect(
+        verified,
+        &verifiedSlot
+    );
+
+    if (status != ConfigStatus::Valid ||
+        verifiedSlot != expectedSlot ||
+        memcmp(&expected, &verified,
+               sizeof(expected)) != 0) {
+
+        invalidate();
+
+        return CommitResult::VerificationFailed;
+    }
+
+    config = verified;
+    selectedSlot = verifiedSlot;
+    initialized = true;
+
+    Serial.printf(
+        "[CONFIG SERVICE] Commit verified. Slot %c, generation %lu\n",
+        selectedSlot,
+        (unsigned long)config.generation
+    );
+
+    return CommitResult::Success;
 }
 
 bool ConfigService::ready() const {
