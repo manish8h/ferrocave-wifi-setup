@@ -2683,7 +2683,6 @@ void setup() {
 
     FerroCave::ConfigMigration::run();
 
-    FerroCave::ConfigMigration::run();
 #endif
     pinMode(BOOT_BUTTON_PIN, INPUT_PULLUP);
     delay(2000);
