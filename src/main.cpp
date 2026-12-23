@@ -19,13 +19,13 @@ WebServer server(80);
 DNSServer dnsServer;
 Preferences prefs;
 
-// V3.7.4a - Device management
+// V3.7.4b - Device management
 WebServer managementServer(80);
 bool managementActive = false;
 String adminPassword;
 String actionToken;
 
-// V3.7.4a - Advanced management
+// V3.7.4b - Advanced management
 bool migrationPending = false;
 bool migrationStarted = false;
 unsigned long migrationAt = 0;
@@ -54,7 +54,7 @@ unsigned long buttonPressedAt = 0;
 
 bool portalActive = false;
 
-// V3.7.4a - Portal lifecycle management
+// V3.7.4b - Portal lifecycle management
 
 enum class PortalMode {
     Initial,
@@ -74,7 +74,7 @@ unsigned long portalTimeoutMs = INITIAL_PORTAL_MS;
 bool recoveryPortalSuppressed = false;
 bool portalRoutesRegistered = false;
 
-// V3.7.4a - Setup API security
+// V3.7.4b - Setup API security
 
 String setupSessionToken;
 String randomToken();
@@ -245,7 +245,7 @@ Show password
 
 <div id="status">Ready</div>
 
-<footer>FerroCave Technologies | Wi-Fi Setup V3.7.4a</footer>
+<footer>FerroCave Technologies | Wi-Fi Setup V3.7.4b</footer>
 </div>
 
 <script>
@@ -254,7 +254,7 @@ const ssid = document.getElementById('ssid');
 const statusBox = document.getElementById('status');
 const saveButton = document.getElementById('save');
 
-// V3.7.4a - Setup countdown
+// V3.7.4b - Setup countdown
 
 const sessionTime =
     document.getElementById('sessionTime');
@@ -1281,7 +1281,7 @@ Use at least 12 characters. Keep your password safe.
     );
     Serial.println();
 
-    Serial.println("FerroCave Setup V3.7.4a started!");
+    Serial.println("FerroCave Setup V3.7.4b started!");
     Serial.println("Setup IP: 192.168.4.1");
     Serial.println("Setup SSID: " + AP_SSID);
     #if defined(FERROCAVE_DEV_MODE)
@@ -1609,7 +1609,7 @@ bool loadAdminPassword() {
 }
 
 
-// V3.7.4a - Login and API security
+// V3.7.4b - Login and API security
 
 const uint8_t MAX_SECURITY_CLIENTS = 16;
 const uint8_t MAX_LOGIN_FAILURES = 5;
@@ -1859,7 +1859,7 @@ footer{text-align:center;color:#64748b;font-size:12px;margin-top:24px}
 <body>
 <div class="card">
 <h1>FerroCave</h1>
-<p class="subtitle">Device Management V3.7.4a</p>
+<p class="subtitle">Device Management V3.7.4b</p>
 <div class="grid">
 )HTML";
 
@@ -1872,7 +1872,7 @@ footer{text-align:center;color:#64748b;font-size:12px;margin-top:24px}
     };
 
     tile("Status", "Online");
-    tile("Firmware", "V3.7.4a");
+    tile("Firmware", "V3.7.4b");
     tile("Device ID", deviceID);
     tile("Setup network", AP_SSID);
     tile("Wi-Fi network", WiFi.SSID());
@@ -2231,7 +2231,7 @@ void checkManagement() {
     managementServer.handleClient();
 }
 
-// V3.7.4a - Customer-friendly setup credentials
+// V3.7.4b - Customer-friendly setup credentials
 
 const char SETUP_ALPHABET[] =
     "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
@@ -2474,6 +2474,180 @@ void runConfigStoreSelfTest() {
         "Corrupted record write rejected"
     );
 
+
+    // V3.7.4b - Dual-slot tests
+
+    Preferences prepare;
+
+    bool prepared = false;
+
+    if (prepare.begin("fctest", false)) {
+
+        prepared = prepare.clear();
+
+        prepare.end();
+    }
+
+    check(prepared, "Dual-slot test preparation");
+
+    DeviceConfig selected{};
+    char active = '\0';
+
+    check(
+        !store.load(selected, &active),
+        "Empty storage detected"
+    );
+
+    check(
+        store.save(config),
+        "First dual-slot save"
+    );
+
+    check(
+        store.load(selected, &active) &&
+        active == 'A' &&
+        selected.generation == 1,
+        "Slot A generation 1 selected"
+    );
+
+    DeviceConfig updated = config;
+
+    ConfigStore::setString(
+        updated.hostname,
+        sizeof(updated.hostname),
+        "ferrocave-test-v2"
+    );
+
+    check(
+        store.save(updated),
+        "Second dual-slot save"
+    );
+
+    check(
+        store.load(selected, &active) &&
+        active == 'B' &&
+        selected.generation == 2 &&
+        strcmp(
+            selected.hostname,
+            "ferrocave-test-v2"
+        ) == 0,
+        "Slot B generation 2 selected"
+    );
+
+    DeviceConfig previous{};
+
+    check(
+        store.readRecord("slotA", previous) &&
+        previous.generation == 1,
+        "Previous configuration preserved"
+    );
+
+    ConfigStore::setString(
+        updated.hostname,
+        sizeof(updated.hostname),
+        "ferrocave-test-v3"
+    );
+
+    check(
+        store.save(updated),
+        "Third dual-slot save"
+    );
+
+    check(
+        store.load(selected, &active) &&
+        active == 'A' &&
+        selected.generation == 3,
+        "Slot A generation 3 selected"
+    );
+
+    // Intentionally corrupt the newest record.
+    // Only the isolated fctest namespace is affected.
+
+    DeviceConfig damaged = selected;
+
+    damaged.crc32 ^= 1U;
+
+    Preferences damageStorage;
+
+    bool damageWritten = false;
+
+    if (damageStorage.begin("fctest", false)) {
+
+        damageWritten =
+            damageStorage.putBytes(
+                "slotA",
+                &damaged,
+                sizeof(damaged)
+            ) == sizeof(damaged);
+
+        damageStorage.end();
+    }
+
+    check(
+        damageWritten,
+        "Simulated configuration corruption"
+    );
+
+    check(
+        store.load(selected, &active) &&
+        active == 'B' &&
+        selected.generation == 2 &&
+        strcmp(
+            selected.hostname,
+            "ferrocave-test-v2"
+        ) == 0,
+        "Automatic fallback to previous slot"
+    );
+
+    check(
+        store.save(updated),
+        "Save after corruption recovery"
+    );
+
+    check(
+        store.load(selected, &active) &&
+        active == 'A' &&
+        selected.generation == 3,
+        "Corrupted slot repaired"
+    );
+
+    check(
+        ConfigStore::isNewer(
+            0U,
+            0xFFFFFFFFUL
+        ),
+        "Generation counter wraparound"
+    );
+
+    bool bothDamaged = false;
+
+    if (damageStorage.begin("fctest", false)) {
+
+        size_t a = damageStorage.putBytes(
+            "slotA",
+            &damaged,
+            sizeof(damaged)
+        );
+
+        size_t b = damageStorage.putBytes(
+            "slotB",
+            &damaged,
+            sizeof(damaged)
+        );
+
+        bothDamaged =
+            a == sizeof(damaged) &&
+            b == sizeof(damaged);
+
+        damageStorage.end();
+    }
+
+    check(
+        bothDamaged &&
+        !store.load(selected, &active),
+        "Both corrupted slots rejected"
+    );
+
     Preferences cleanup;
 
     bool cleaned = false;
@@ -2508,7 +2682,7 @@ void setup() {
     pinMode(BOOT_BUTTON_PIN, INPUT_PULLUP);
     delay(2000);
 
-    Serial.println("\nFerroCave Wi-Fi Setup V3.7.4a");
+    Serial.println("\nFerroCave Wi-Fi Setup V3.7.4b");
 
     identityReady = initializeDeviceIdentity();
 

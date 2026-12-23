@@ -213,4 +213,115 @@ bool ConfigStore::writeRecord(
     ) == 0;
 }
 
+
+// V3.7.4b - Dual-slot storage
+
+bool ConfigStore::isNewer(
+    uint32_t candidate,
+    uint32_t reference
+) {
+
+    uint32_t difference = candidate - reference;
+
+    return difference != 0 &&
+           difference < 0x80000000UL;
+}
+
+
+bool ConfigStore::load(
+    DeviceConfig& config,
+    char* activeSlot
+) {
+
+    DeviceConfig slotA{};
+    DeviceConfig slotB{};
+
+    if (activeSlot) {
+        *activeSlot = '\0';
+    }
+
+    bool validA = readRecord("slotA", slotA);
+    bool validB = readRecord("slotB", slotB);
+
+    if (!validA && !validB) {
+        return false;
+    }
+
+    bool useB = validB &&
+        (!validA ||
+         isNewer(
+             slotB.generation,
+             slotA.generation
+         ));
+
+    if (useB) {
+
+        config = slotB;
+
+        if (activeSlot) {
+            *activeSlot = 'B';
+        }
+
+    } else {
+
+        config = slotA;
+
+        if (activeSlot) {
+            *activeSlot = 'A';
+        }
+    }
+
+    return true;
+}
+
+
+bool ConfigStore::save(
+    const DeviceConfig& config
+) {
+
+    DeviceConfig current{};
+    DeviceConfig candidate = config;
+
+    char activeSlot = '\0';
+
+    bool existing = load(
+        current,
+        &activeSlot
+    );
+
+    candidate.generation = existing
+        ? current.generation + 1U
+        : 1U;
+
+    seal(candidate);
+
+    if (!validate(candidate)) {
+        return false;
+    }
+
+    const char* target =
+        activeSlot == 'A'
+        ? "slotB"
+        : "slotA";
+
+    if (!writeRecord(target, candidate)) {
+        return false;
+    }
+
+    DeviceConfig verified{};
+
+    char verifiedSlot = '\0';
+
+    if (!load(verified, &verifiedSlot)) {
+        return false;
+    }
+
+    return verifiedSlot == target[4] &&
+           memcmp(
+               &candidate,
+               &verified,
+               sizeof(candidate)
+           ) == 0;
+}
+
 }

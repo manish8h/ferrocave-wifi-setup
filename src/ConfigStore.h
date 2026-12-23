@@ -66,6 +66,22 @@ public:
         const DeviceConfig& config
     );
 
+    // V3.7.4b - Dual-slot storage
+
+    bool load(
+        DeviceConfig& config,
+        char* activeSlot = nullptr
+    );
+
+    bool save(
+        const DeviceConfig& config
+    );
+
+    static bool isNewer(
+        uint32_t candidate,
+        uint32_t reference
+    );
+
 private:
 
     const char* namespaceName;
