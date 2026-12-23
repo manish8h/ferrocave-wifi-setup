@@ -67,6 +67,46 @@ StorageState inspectStorage() {
 }
 
 
+
+bool legacyMigrationAllowed() {
+
+    nvs_handle_t handle;
+
+    esp_err_t result = nvs_open(
+        "fcstate",
+        NVS_READONLY,
+        &handle
+    );
+
+    if (result == ESP_ERR_NVS_NOT_FOUND) {
+        return true;
+    }
+
+    if (result != ESP_OK) {
+        return false;
+    }
+
+    uint8_t blocked = 0;
+
+    result = nvs_get_u8(
+        handle,
+        "noLegacy",
+        &blocked
+    );
+
+    nvs_close(handle);
+
+    if (result == ESP_ERR_NVS_NOT_FOUND) {
+        return true;
+    }
+
+    if (result != ESP_OK) {
+        return false;
+    }
+
+    return blocked == 0;
+}
+
 bool readLegacy(DeviceConfig& config) {
 
     nvs_handle_t handle;
@@ -197,6 +237,16 @@ bool sameConfiguration(
 
 
 bool ConfigMigration::run() {
+
+    if (!legacyMigrationAllowed()) {
+
+        Serial.println(
+            "[MIGRATION] Legacy migration blocked."
+        );
+
+        return false;
+    }
+
 
     Serial.println();
     Serial.println(

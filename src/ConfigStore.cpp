@@ -2,6 +2,7 @@
 
 #include <stddef.h>
 #include <string.h>
+#include <nvs.h>
 
 namespace FerroCave {
 
@@ -131,45 +132,90 @@ bool ConfigStore::validate(
 }
 
 
+
+RecordStatus ConfigStore::inspectRecord(
+    const char* key,
+    DeviceConfig& config
+) {
+    nvs_handle_t handle;
+
+    esp_err_t result = nvs_open(
+        namespaceName,
+        NVS_READONLY,
+        &handle
+    );
+
+    if (result == ESP_ERR_NVS_NOT_FOUND) {
+        return RecordStatus::Missing;
+    }
+
+    if (result != ESP_OK) {
+        return RecordStatus::StorageError;
+    }
+
+    size_t length = 0;
+
+    result = nvs_get_blob(
+        handle, key, nullptr, &length
+    );
+
+    if (result != ESP_OK) {
+
+        nvs_close(handle);
+
+        return result == ESP_ERR_NVS_NOT_FOUND
+            ? RecordStatus::Missing
+            : RecordStatus::StorageError;
+    }
+
+    // Preserve unknown record formats.
+    if (length != sizeof(DeviceConfig)) {
+
+        nvs_close(handle);
+
+        return RecordStatus::Unsupported;
+    }
+
+    DeviceConfig candidate{};
+
+    result = nvs_get_blob(
+        handle,
+        key,
+        &candidate,
+        &length
+    );
+
+    nvs_close(handle);
+
+    if (result != ESP_OK ||
+        length != sizeof(candidate)) {
+
+        return RecordStatus::StorageError;
+    }
+
+    if (candidate.magic == CONFIG_MAGIC &&
+        candidate.schema != CONFIG_SCHEMA) {
+
+        return RecordStatus::Unsupported;
+    }
+
+    if (!validate(candidate)) {
+        return RecordStatus::Corrupted;
+    }
+
+    config = candidate;
+
+    return RecordStatus::Valid;
+}
+
+
 bool ConfigStore::readRecord(
     const char* key,
     DeviceConfig& config
 ) {
 
-    Preferences storage;
-
-    if (!storage.begin(namespaceName, true)) {
-        return false;
-    }
-
-    if (storage.getBytesLength(key) !=
-        sizeof(DeviceConfig)) {
-
-        storage.end();
-        return false;
-    }
-
-    DeviceConfig candidate{};
-
-    size_t received = storage.getBytes(
-        key,
-        &candidate,
-        sizeof(candidate)
-    );
-
-    storage.end();
-
-    if (received != sizeof(candidate)) {
-        return false;
-    }
-
-    if (!validate(candidate)) {
-        return false;
-    }
-
-    config = candidate;
-
-    return true;
+    return inspectRecord(key, config) ==
+        RecordStatus::Valid;
 }
 
 
@@ -228,50 +274,97 @@ bool ConfigStore::isNewer(
 }
 
 
-bool ConfigStore::load(
+
+ConfigStatus ConfigStore::inspect(
     DeviceConfig& config,
     char* activeSlot
 ) {
 
-    DeviceConfig slotA{};
-    DeviceConfig slotB{};
+    DeviceConfig a{};
+    DeviceConfig b{};
 
     if (activeSlot) {
         *activeSlot = '\0';
     }
 
-    bool validA = readRecord("slotA", slotA);
-    bool validB = readRecord("slotB", slotB);
+    RecordStatus statusA =
+        inspectRecord("slotA", a);
+
+    RecordStatus statusB =
+        inspectRecord("slotB", b);
+
+    if (statusA == RecordStatus::StorageError ||
+        statusB == RecordStatus::StorageError) {
+
+        return ConfigStatus::StorageError;
+    }
+
+    if (statusA == RecordStatus::Unsupported ||
+        statusB == RecordStatus::Unsupported) {
+
+        return ConfigStatus::Unsupported;
+    }
+
+    bool validA = statusA == RecordStatus::Valid;
+    bool validB = statusB == RecordStatus::Valid;
 
     if (!validA && !validB) {
-        return false;
+
+        if (statusA == RecordStatus::Missing &&
+            statusB == RecordStatus::Missing) {
+
+            return ConfigStatus::Empty;
+        }
+
+        return ConfigStatus::Corrupted;
+    }
+
+    if (validA && validB) {
+
+        uint32_t difference =
+            a.generation - b.generation;
+
+        if (difference == 0x80000000UL) {
+            return ConfigStatus::Conflict;
+        }
+
+        if (difference == 0 &&
+            memcmp(&a, &b, sizeof(a)) != 0) {
+
+            return ConfigStatus::Conflict;
+        }
     }
 
     bool useB = validB &&
         (!validA ||
-         isNewer(
-             slotB.generation,
-             slotA.generation
-         ));
+         isNewer(b.generation, a.generation));
 
-    if (useB) {
+    config = useB ? b : a;
 
-        config = slotB;
-
-        if (activeSlot) {
-            *activeSlot = 'B';
-        }
-
-    } else {
-
-        config = slotA;
-
-        if (activeSlot) {
-            *activeSlot = 'A';
-        }
+    if (activeSlot) {
+        *activeSlot = useB ? 'B' : 'A';
     }
 
-    return true;
+    if (statusA == RecordStatus::Corrupted ||
+        statusB == RecordStatus::Corrupted) {
+
+        return ConfigStatus::Recoverable;
+    }
+
+    return ConfigStatus::Valid;
+}
+
+
+bool ConfigStore::load(
+    DeviceConfig& config,
+    char* activeSlot
+) {
+
+    ConfigStatus status =
+        inspect(config, activeSlot);
+
+    return status == ConfigStatus::Valid ||
+           status == ConfigStatus::Recoverable;
 }
 
 
@@ -284,10 +377,24 @@ bool ConfigStore::save(
 
     char activeSlot = '\0';
 
-    bool existing = load(
+    ConfigStatus status = inspect(
         current,
         &activeSlot
     );
+
+    if (status != ConfigStatus::Empty &&
+        status != ConfigStatus::Valid &&
+        status != ConfigStatus::Recoverable) {
+
+        Serial.println(
+            "[CONFIG] Unsafe storage state. Write blocked."
+        );
+
+        return false;
+    }
+
+    bool existing =
+        status != ConfigStatus::Empty;
 
     candidate.generation = existing
         ? current.generation + 1U

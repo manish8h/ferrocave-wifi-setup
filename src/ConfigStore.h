@@ -30,6 +30,24 @@ static_assert(
     "Unexpected configuration record size"
 );
 
+enum class RecordStatus {
+    Missing,
+    Valid,
+    Corrupted,
+    Unsupported,
+    StorageError
+};
+
+enum class ConfigStatus {
+    Empty,
+    Valid,
+    Recoverable,
+    Corrupted,
+    Unsupported,
+    StorageError,
+    Conflict
+};
+
 class ConfigStore {
 
 public:
@@ -80,6 +98,16 @@ public:
     static bool isNewer(
         uint32_t candidate,
         uint32_t reference
+    );
+
+    RecordStatus inspectRecord(
+        const char* key,
+        DeviceConfig& config
+    );
+
+    ConfigStatus inspect(
+        DeviceConfig& config,
+        char* activeSlot = nullptr
     );
 
 private:
