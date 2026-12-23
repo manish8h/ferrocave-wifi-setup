@@ -4,6 +4,7 @@
 #include <WebServer.h>
 #include <DNSServer.h>
 #include <Preferences.h>
+#include "ConfigStore.h"
 #include <ESPmDNS.h>
 
 String AP_SSID;
@@ -18,13 +19,13 @@ WebServer server(80);
 DNSServer dnsServer;
 Preferences prefs;
 
-// V3.7.3c - Device management
+// V3.7.4a - Device management
 WebServer managementServer(80);
 bool managementActive = false;
 String adminPassword;
 String actionToken;
 
-// V3.7.3c - Advanced management
+// V3.7.4a - Advanced management
 bool migrationPending = false;
 bool migrationStarted = false;
 unsigned long migrationAt = 0;
@@ -53,7 +54,7 @@ unsigned long buttonPressedAt = 0;
 
 bool portalActive = false;
 
-// V3.7.3c - Portal lifecycle management
+// V3.7.4a - Portal lifecycle management
 
 enum class PortalMode {
     Initial,
@@ -73,7 +74,7 @@ unsigned long portalTimeoutMs = INITIAL_PORTAL_MS;
 bool recoveryPortalSuppressed = false;
 bool portalRoutesRegistered = false;
 
-// V3.7.3c - Setup API security
+// V3.7.4a - Setup API security
 
 String setupSessionToken;
 String randomToken();
@@ -244,7 +245,7 @@ Show password
 
 <div id="status">Ready</div>
 
-<footer>FerroCave Technologies | Wi-Fi Setup V3.7.3c</footer>
+<footer>FerroCave Technologies | Wi-Fi Setup V3.7.4a</footer>
 </div>
 
 <script>
@@ -253,7 +254,7 @@ const ssid = document.getElementById('ssid');
 const statusBox = document.getElementById('status');
 const saveButton = document.getElementById('save');
 
-// V3.7.3c - Setup countdown
+// V3.7.4a - Setup countdown
 
 const sessionTime =
     document.getElementById('sessionTime');
@@ -1280,7 +1281,7 @@ Use at least 12 characters. Keep your password safe.
     );
     Serial.println();
 
-    Serial.println("FerroCave Setup V3.7.3c started!");
+    Serial.println("FerroCave Setup V3.7.4a started!");
     Serial.println("Setup IP: 192.168.4.1");
     Serial.println("Setup SSID: " + AP_SSID);
     #if defined(FERROCAVE_DEV_MODE)
@@ -1608,7 +1609,7 @@ bool loadAdminPassword() {
 }
 
 
-// V3.7.3c - Login and API security
+// V3.7.4a - Login and API security
 
 const uint8_t MAX_SECURITY_CLIENTS = 16;
 const uint8_t MAX_LOGIN_FAILURES = 5;
@@ -1858,7 +1859,7 @@ footer{text-align:center;color:#64748b;font-size:12px;margin-top:24px}
 <body>
 <div class="card">
 <h1>FerroCave</h1>
-<p class="subtitle">Device Management V3.7.3c</p>
+<p class="subtitle">Device Management V3.7.4a</p>
 <div class="grid">
 )HTML";
 
@@ -1871,7 +1872,7 @@ footer{text-align:center;color:#64748b;font-size:12px;margin-top:24px}
     };
 
     tile("Status", "Online");
-    tile("Firmware", "V3.7.3c");
+    tile("Firmware", "V3.7.4a");
     tile("Device ID", deviceID);
     tile("Setup network", AP_SSID);
     tile("Wi-Fi network", WiFi.SSID());
@@ -2230,7 +2231,7 @@ void checkManagement() {
     managementServer.handleClient();
 }
 
-// V3.7.3c - Customer-friendly setup credentials
+// V3.7.4a - Customer-friendly setup credentials
 
 const char SETUP_ALPHABET[] =
     "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
@@ -2329,12 +2330,185 @@ bool initializeDeviceIdentity() {
     return true;
 }
 
+
+#if defined(FERROCAVE_DEV_MODE)
+
+void runConfigStoreSelfTest() {
+
+    using namespace FerroCave;
+
+    Serial.println();
+    Serial.println("[CONFIG TEST] Starting storage tests.");
+
+    unsigned int passed = 0;
+    unsigned int failed = 0;
+
+    auto check = [&](bool result, const char* name) {
+
+        Serial.print("[CONFIG TEST] ");
+
+        if (result) {
+            passed++;
+            Serial.print("PASS: ");
+        } else {
+            failed++;
+            Serial.print("FAIL: ");
+        }
+
+        Serial.println(name);
+    };
+
+    DeviceConfig config{};
+
+    ConfigStore::initialize(config);
+
+    check(
+        config.magic == CONFIG_MAGIC &&
+        config.schema == CONFIG_SCHEMA &&
+        config.recordSize == sizeof(DeviceConfig),
+        "Record initialization"
+    );
+
+    bool fieldsOK =
+
+        ConfigStore::setString(
+            config.ssid,
+            sizeof(config.ssid),
+            "FerroCave-Test"
+        ) &&
+
+        ConfigStore::setString(
+            config.wifiPassword,
+            sizeof(config.wifiPassword),
+            "DummyWifi123"
+        ) &&
+
+        ConfigStore::setString(
+            config.hostname,
+            sizeof(config.hostname),
+            "ferrocave-test"
+        ) &&
+
+        ConfigStore::setString(
+            config.adminPassword,
+            sizeof(config.adminPassword),
+            "DummyAdmin123"
+        );
+
+    check(fieldsOK, "Configuration fields");
+
+    config.generation = 1;
+
+    ConfigStore::seal(config);
+
+    check(
+        ConfigStore::validate(config),
+        "CRC32 validation"
+    );
+
+    DeviceConfig corrupted = config;
+
+    corrupted.ssid[0] ^= 1;
+
+    check(
+        !ConfigStore::validate(corrupted),
+        "Corruption detection"
+    );
+
+    DeviceConfig badSchema = config;
+
+    badSchema.schema = 99;
+
+    ConfigStore::seal(badSchema);
+
+    check(
+        !ConfigStore::validate(badSchema),
+        "Unsupported schema rejected"
+    );
+
+    char smallBuffer[4] = {};
+
+    check(
+        !ConfigStore::setString(
+            smallBuffer,
+            sizeof(smallBuffer),
+            "TooLong"
+        ),
+        "Oversized string rejected"
+    );
+
+    ConfigStore store("fctest");
+
+    check(
+        store.writeRecord("testRecord", config),
+        "NVS record write"
+    );
+
+    DeviceConfig restored{};
+
+    bool loaded = store.readRecord(
+        "testRecord",
+        restored
+    );
+
+    check(
+        loaded,
+        "NVS record read"
+    );
+
+    check(
+        loaded &&
+        memcmp(
+            &config,
+            &restored,
+            sizeof(config)
+        ) == 0,
+        "Exact record verification"
+    );
+
+    check(
+        !store.writeRecord(
+            "badRecord",
+            corrupted
+        ),
+        "Corrupted record write rejected"
+    );
+
+    Preferences cleanup;
+
+    bool cleaned = false;
+
+    if (cleanup.begin("fctest", false)) {
+
+        cleaned = cleanup.clear();
+
+        cleanup.end();
+    }
+
+    check(cleaned, "Test storage cleanup");
+
+    Serial.printf(
+        "[CONFIG TEST] Results: %u passed, %u failed\n",
+        passed,
+        failed
+    );
+
+    Serial.println();
+}
+
+#endif
+
 void setup() {
     Serial.begin(115200);
+
+#if defined(FERROCAVE_DEV_MODE)
+    delay(1000);
+    runConfigStoreSelfTest();
+#endif
     pinMode(BOOT_BUTTON_PIN, INPUT_PULLUP);
     delay(2000);
 
-    Serial.println("\nFerroCave Wi-Fi Setup V3.7.3c");
+    Serial.println("\nFerroCave Wi-Fi Setup V3.7.4a");
 
     identityReady = initializeDeviceIdentity();
 
