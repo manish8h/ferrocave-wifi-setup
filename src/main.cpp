@@ -22,13 +22,13 @@ DNSServer dnsServer;
 Preferences prefs;
 FerroCave::ConfigService configService;
 
-// V3.7.4d.3a - Device management
+// V3.7.4d.3b - Device management
 WebServer managementServer(80);
 bool managementActive = false;
 String adminPassword;
 String actionToken;
 
-// V3.7.4d.3a - Advanced management
+// V3.7.4d.3b - Advanced management
 bool migrationPending = false;
 bool migrationStarted = false;
 unsigned long migrationAt = 0;
@@ -57,7 +57,7 @@ unsigned long buttonPressedAt = 0;
 
 bool portalActive = false;
 
-// V3.7.4d.3a - Portal lifecycle management
+// V3.7.4d.3b - Portal lifecycle management
 
 enum class PortalMode {
     Initial,
@@ -77,7 +77,7 @@ unsigned long portalTimeoutMs = INITIAL_PORTAL_MS;
 bool recoveryPortalSuppressed = false;
 bool portalRoutesRegistered = false;
 
-// V3.7.4d.3a - Setup API security
+// V3.7.4d.3b - Setup API security
 
 String setupSessionToken;
 String randomToken();
@@ -248,7 +248,7 @@ Show password
 
 <div id="status">Ready</div>
 
-<footer>FerroCave Technologies | Wi-Fi Setup V3.7.4d.3a</footer>
+<footer>FerroCave Technologies | Wi-Fi Setup V3.7.4d.3b</footer>
 </div>
 
 <script>
@@ -257,7 +257,7 @@ const ssid = document.getElementById('ssid');
 const statusBox = document.getElementById('status');
 const saveButton = document.getElementById('save');
 
-// V3.7.4d.3a - Setup countdown
+// V3.7.4d.3b - Setup countdown
 
 const sessionTime =
     document.getElementById('sessionTime');
@@ -634,6 +634,43 @@ String jsonEscape(const String& value) {
     }
 
     return result;
+}
+
+// V3.7.4d.3b - Strict hostname validation.
+
+bool normalizeRequestedHostname(
+    String input,
+    String& normalized
+) {
+
+    input.trim();
+    input.toLowerCase();
+
+    if (input.isEmpty() || input.length() > 32) {
+        return false;
+    }
+
+    if (input.startsWith("-") ||
+        input.endsWith("-")) {
+
+        return false;
+    }
+
+    for (size_t i = 0; i < input.length(); i++) {
+
+        char c = input[i];
+
+        bool valid =
+            (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') ||
+            c == '-';
+
+        if (!valid) return false;
+    }
+
+    normalized = input;
+
+    return true;
 }
 
 String sanitizeHostname(String name) {
@@ -1215,7 +1252,7 @@ Use at least 12 characters. Keep your password safe.
     );
     Serial.println();
 
-    Serial.println("FerroCave Setup V3.7.4d.3a started!");
+    Serial.println("FerroCave Setup V3.7.4d.3b started!");
     Serial.println("Setup IP: 192.168.4.1");
     Serial.println("Setup SSID: " + AP_SSID);
     #if defined(FERROCAVE_DEV_MODE)
@@ -1225,7 +1262,7 @@ Use at least 12 characters. Keep your password safe.
 
 void checkConnection() {
 
-    // Configuration writes disabled in V3.7.4d.3a.
+    // Configuration writes disabled in V3.7.4d.3b.
 
 }
 
@@ -1470,7 +1507,7 @@ bool loadAdminPassword() {
 }
 
 
-// V3.7.4d.3a - Login and API security
+// V3.7.4d.3b - Login and API security
 
 const uint8_t MAX_SECURITY_CLIENTS = 16;
 const uint8_t MAX_LOGIN_FAILURES = 5;
@@ -1720,7 +1757,7 @@ footer{text-align:center;color:#64748b;font-size:12px;margin-top:24px}
 <body>
 <div class="card">
 <h1>FerroCave</h1>
-<p class="subtitle">Device Management V3.7.4d.3a</p>
+<p class="subtitle">Device Management V3.7.4d.3b</p>
 <div class="grid">
 )HTML";
 
@@ -1733,7 +1770,7 @@ footer{text-align:center;color:#64748b;font-size:12px;margin-top:24px}
     };
 
     tile("Status", "Online");
-    tile("Firmware", "V3.7.4d.3a");
+    tile("Firmware", "V3.7.4d.3b");
     tile("Device ID", deviceID);
     tile("Setup network", AP_SSID);
     tile("Wi-Fi network", WiFi.SSID());
@@ -1816,7 +1853,7 @@ void scheduleRestart() {
 
 void checkWiFiMigration() {
 
-    // Wi-Fi migration disabled in V3.7.4d.3a.
+    // Wi-Fi migration disabled in V3.7.4d.3b.
 
 }
 
@@ -1885,11 +1922,140 @@ void registerManagementRoutes() {
             "Cache-Control", "no-store"
         );
 
-        managementServer.send(
-            503,
-            "text/plain",
-            "Configuration changes temporarily disabled."
+        if (restartPending ||
+            migrationPending ||
+            connecting ||
+            portalActive) {
+
+            managementServer.send(
+                409,
+                "text/plain",
+                "Device busy. Try again later."
+            );
+
+            return;
+        }
+
+        if (!configService.ready()) {
+
+            managementServer.send(
+                503,
+                "text/plain",
+                "Configuration unavailable."
+            );
+
+            return;
+        }
+
+        if (!managementServer.hasArg("device")) {
+
+            managementServer.send(
+                400,
+                "text/plain",
+                "Device name is required."
+            );
+
+            return;
+        }
+
+        String requestedHostname;
+
+        if (!normalizeRequestedHostname(
+                managementServer.arg("device"),
+                requestedHostname)) {
+
+            managementServer.send(
+                400,
+                "text/plain",
+                "Invalid device name. Use 1-32 letters, numbers or hyphens."
+            );
+
+            return;
+        }
+
+        if (requestedHostname == deviceHostname) {
+
+            managementServer.send(
+                200,
+                "text/plain",
+                "Device name unchanged. No configuration write required."
+            );
+
+            return;
+        }
+
+        FerroCave::DeviceConfig candidate{};
+
+        if (!configService.snapshot(candidate)) {
+
+            managementServer.send(
+                503,
+                "text/plain",
+                "Configuration snapshot unavailable."
+            );
+
+            return;
+        }
+
+        if (!FerroCave::ConfigStore::setString(
+                candidate.hostname,
+                sizeof(candidate.hostname),
+                requestedHostname)) {
+
+            managementServer.send(
+                400,
+                "text/plain",
+                "Invalid hostname length."
+            );
+
+            return;
+        }
+
+        FerroCave::CommitResult result =
+            configService.commit(candidate);
+
+        if (result != FerroCave::CommitResult::Success) {
+
+            Serial.printf(
+                "[HOSTNAME] Commit failed. Result: %d\n",
+                static_cast<int>(result)
+            );
+
+            managementServer.send(
+                500,
+                "text/plain",
+                "Configuration update could not be verified."
+            );
+
+            if (!configService.ready()) {
+
+                Serial.println(
+                    "[HOSTNAME] Configuration cache invalidated. Restart required."
+                );
+
+                scheduleRestart();
+            }
+
+            return;
+        }
+
+        Serial.println(
+            "[HOSTNAME] Configuration update verified."
         );
+
+        Serial.println(
+            "[HOSTNAME] New hostname: " + requestedHostname
+        );
+
+        managementServer.send(
+            200,
+            "text/plain",
+            "Device name saved. Restarting...\n"
+            "New dashboard: http://" +
+            requestedHostname + ".local"
+        );
+
+        scheduleRestart();
 
     });
 
@@ -1962,7 +2128,7 @@ void checkManagement() {
     managementServer.handleClient();
 }
 
-// V3.7.4d.3a - Customer-friendly setup credentials
+// V3.7.4d.3b - Customer-friendly setup credentials
 
 const char SETUP_ALPHABET[] =
     "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
@@ -2206,7 +2372,7 @@ void runConfigStoreSelfTest() {
     );
 
 
-    // V3.7.4d.3a - Dual-slot tests
+    // V3.7.4d.3b - Dual-slot tests
 
     Preferences prepare;
 
@@ -2380,7 +2546,7 @@ void runConfigStoreSelfTest() {
     );
 
 
-    // V3.7.4d.3a - Storage safety tests
+    // V3.7.4d.3b - Storage safety tests
 
     DeviceConfig safetyRecord{};
 
@@ -2518,7 +2684,7 @@ void setup() {
     pinMode(BOOT_BUTTON_PIN, INPUT_PULLUP);
     delay(2000);
 
-    Serial.println("\nFerroCave Wi-Fi Setup V3.7.4d.3a");
+    Serial.println("\nFerroCave Wi-Fi Setup V3.7.4d.3b");
 
     identityReady = initializeDeviceIdentity();
 
@@ -2573,6 +2739,12 @@ void setup() {
 void loop() {
 
     if (!configService.ready()) {
+
+        if (restartPending &&
+            (int32_t)(millis() - restartAt) >= 0) {
+
+            ESP.restart();
+        }
         delay(1000);
         return;
     }
