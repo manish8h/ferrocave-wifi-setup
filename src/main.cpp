@@ -1254,7 +1254,17 @@ Use at least 12 characters. Keep your password safe.
     portalRoutesRegistered = true;
     }
 
-    if (!server.start() || !dnsServer.start(53,"*",apIP)) {
+    // V3.8.1 - Restrict DNS to the device hostname.
+    // Prevent unrelated background HTTPS traffic
+    // from overwhelming the ESP32 TLS listener.
+    String setupDomain = initialSetup
+        ? defaultHostname
+        : configService.hostname();
+
+    setupDomain += ".local";
+
+    if (!server.start() ||
+        !dnsServer.start(53, setupDomain, apIP)) {
         server.stop();
         resetSetupSecurity();
         WiFi.softAPdisconnect(true);
@@ -1262,6 +1272,10 @@ Use at least 12 characters. Keep your password safe.
         Serial.println("Secure portal unavailable.");
         return;
     }
+
+    Serial.println(
+        "[PORTAL] Scoped DNS enabled. Open https://192.168.4.1/"
+    );
 
     portalMode = mode;
     portalStartedAt = millis();
