@@ -1,3 +1,4 @@
+#include "Guard.h"
 #include "ConfigService.h"
 
 #include <string.h>
@@ -6,7 +7,7 @@ namespace FerroCave {
 
 ConfigService::ConfigService(
     const char* storageNamespace
-) : store(storageNamespace) {
+) : store(storageNamespace), guarded(!strcmp(storageNamespace,"fcconfig")) {
 }
 
 void ConfigService::invalidate() {
@@ -87,7 +88,7 @@ bool ConfigService::begin() {
     );
 
     if (status != ConfigStatus::Valid ||
-        !validateFields(config)) {
+        !validateFields(config) || (guarded && !Guard::matches(config))) {
 
         Serial.println(
             "[CONFIG SERVICE] Configuration rejected."
@@ -181,7 +182,7 @@ CommitResult ConfigService::commit(
     char expectedSlot =
         currentSlot == 'A' ? 'B' : 'A';
 
-    if (!store.save(candidate)) {
+    if (!(guarded ? Guard::write(candidate) : store.save(candidate))) {
 
         // A failed return does not guarantee
         // that persistent storage was unchanged.

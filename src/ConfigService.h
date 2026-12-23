@@ -45,6 +45,7 @@ public:
 private:
 
     ConfigStore store;
+    const bool guarded;
 
     DeviceConfig config{};
     bool initialized = false;

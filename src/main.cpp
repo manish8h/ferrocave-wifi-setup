@@ -1,7 +1,9 @@
 
 #include <Arduino.h>
 #include <WiFi.h>
-#include <WebServer.h>
+#include "SecureServer.h"
+#include "Guard.h"
+#include <esp_wifi.h>
 #include <DNSServer.h>
 #include <Preferences.h>
 #include "ConfigStore.h"
@@ -9,6 +11,8 @@
 #include "ConfigMigration.h"
 #include <ESPmDNS.h>
 
+// Leave room for nested storage verification and TLS request handling.
+SET_LOOP_TASK_STACK_SIZE(12288);
 String AP_SSID;
 String deviceID;
 String defaultHostname;
@@ -17,25 +21,25 @@ bool identityReady = false;
 
 IPAddress apIP(192, 168, 4, 1);
 
-WebServer server(80);
+SecureServer server;
 DNSServer dnsServer;
 Preferences prefs;
 FerroCave::ConfigService configService;
 
-// V3.7.4d.3b - Device management
-WebServer managementServer(80);
+// V3.8-dev - Device management
+SecureServer managementServer;
 bool managementActive = false;
 String adminPassword;
 String actionToken;
 
-// V3.7.4d.3b - Advanced management
+// V3.8-dev - Advanced management
 bool migrationPending = false;
 bool migrationStarted = false;
 unsigned long migrationAt = 0;
-String migrationSSID;
-String migrationPassword;
-
-
+FerroCave::DeviceConfig trial{};
+bool initialSetup=false;
+bool locked=true;
+void scheduleRestart();
 
 // V3.3 - Hostname and mDNS
 String deviceHostname;
@@ -57,7 +61,7 @@ unsigned long buttonPressedAt = 0;
 
 bool portalActive = false;
 
-// V3.7.4d.3b - Portal lifecycle management
+// V3.8-dev - Portal lifecycle management
 
 enum class PortalMode {
     Initial,
@@ -77,7 +81,7 @@ unsigned long portalTimeoutMs = INITIAL_PORTAL_MS;
 bool recoveryPortalSuppressed = false;
 bool portalRoutesRegistered = false;
 
-// V3.7.4d.3b - Setup API security
+// V3.8-dev - Setup API security
 
 String setupSessionToken;
 String randomToken();
@@ -119,9 +123,6 @@ bool restartPending = false;
 unsigned long connectStarted = 0;
 unsigned long restartAt = 0;
 
-String pendingSSID;
-String pendingPassword;
-String pendingAdminPassword;
 bool adminSetupRequired = false;
 String pendingDevice;
 String connectionStatus = "idle";
@@ -248,7 +249,7 @@ Show password
 
 <div id="status">Ready</div>
 
-<footer>FerroCave Technologies | Wi-Fi Setup V3.7.4d.3b</footer>
+<footer>FerroCave Technologies | Wi-Fi Setup V3.8-dev</footer>
 </div>
 
 <script>
@@ -257,7 +258,7 @@ const ssid = document.getElementById('ssid');
 const statusBox = document.getElementById('status');
 const saveButton = document.getElementById('save');
 
-// V3.7.4d.3b - Setup countdown
+// V3.8-dev - Setup countdown
 
 const sessionTime =
     document.getElementById('sessionTime');
@@ -586,6 +587,8 @@ async function checkStatus() {
             statusBox.textContent =
                 'Connected successfully!\nIP: ' + data.ip +
                 '\nDevice will restart shortly.';
+        } else if (data.status === 'storage-error') {
+            statusBox.textContent = 'Save could not be verified. Device restarting.';
         } else if (data.status === 'failed') {
             statusBox.textContent =
                 'Connection failed. Check your Wi-Fi details.';
@@ -636,7 +639,7 @@ String jsonEscape(const String& value) {
     return result;
 }
 
-// V3.7.4d.3b - Strict hostname validation.
+// V3.8-dev - Strict hostname validation.
 
 bool normalizeRequestedHostname(
     String input,
@@ -859,8 +862,8 @@ bool authorizeSetupRequest(
     bool configurationSave = false
 ) {
 
-    if (!portalActive ||
-        server.client().localIP() != apIP) {
+    if (!portalActive || server.localIP()!=apIP ||
+        (millis()-portalStartedAt>=portalTimeoutMs && !connecting && !restartPending)) {
 
         server.send(
             403, "text/plain",
@@ -874,7 +877,7 @@ bool authorizeSetupRequest(
         "Cache-Control", "no-store"
     );
 
-    IPAddress ip = server.client().remoteIP();
+    IPAddress ip = server.remoteIP();
 
     SetupClient* client = getSetupClient(ip);
 
@@ -994,7 +997,7 @@ void handleScan() {
 
     String json = "{\"scanning\":false,\"networks\":[";
 
-    for (int i = 0; i < count; i++) {
+    for (int i = 0; i < count && i < 32; i++) {
         if (i > 0) json += ",";
 
         json += "{\"ssid\":\"";
@@ -1013,17 +1016,49 @@ void handleScan() {
     WiFi.scanDelete();
 }
 
+bool prepareTrial(SecureServer& source, bool setup) {
+    using namespace FerroCave;
+    DeviceConfig candidate{};
+    if (initialSetup) {
+        ConfigStore::initialize(candidate);
+        String pass=source.arg("adminPassword");
+        if (pass!=source.arg("adminConfirm") ||
+            !ConfigStore::setString(candidate.adminPassword,sizeof(candidate.adminPassword),pass))
+            return false;
+    } else if (!configService.snapshot(candidate)) return false;
+    if (setup) {
+        String host;
+        if (!normalizeRequestedHostname(source.arg("device"),host) ||
+            !ConfigStore::setString(candidate.hostname,sizeof(candidate.hostname),host)) return false;
+    }
+    String pass=source.arg("password");
+    if (pass.length()==64) {
+        for (unsigned i=0;i<64;i++) if (!isxdigit((unsigned char)pass[i])) return false;
+    }
+    if (!source.hasArg("password") ||
+        !ConfigStore::setString(candidate.ssid,sizeof(candidate.ssid),source.arg("ssid")) ||
+        !ConfigStore::setString(candidate.wifiPassword,sizeof(candidate.wifiPassword),pass) ||
+        !ConfigService::validateFields(candidate)) return false;
+    trial=candidate;
+    migrationAt=millis();
+    migrationPending=connecting=true;
+    migrationStarted=false;
+    connectionStatus="connecting";
+    return true;
+}
+
 void handleSave() {
-
     if (!authorizeSetupRequest(true)) return;
-
-    server.sendHeader("Cache-Control", "no-store");
-
-    server.send(
-        503,
-        "text/plain",
-        "Configuration changes temporarily disabled."
-    );
+    if (connecting || restartPending || WiFi.scanComplete()==WIFI_SCAN_RUNNING ||
+        millis()-portalStartedAt>=portalTimeoutMs) {
+        server.send(409,"text/plain","Busy or expired. Retry after scanning.");
+        return;
+    }
+    if (!prepareTrial(server,true)) {
+        server.send(400,"text/plain","Check network, hostname and password fields.");
+        return;
+    }
+    server.send(202,"text/plain","Testing network");
 }
 
 unsigned long portalRemainingSeconds() {
@@ -1082,24 +1117,17 @@ void startPortal(
 
     if (portalActive) return;
 
-    if (!configService.ready()) {
-
-        Serial.println("Configuration storage unavailable.");
-        return;
-    }
-
-    adminSetupRequired =
-        configService.adminPassword().isEmpty();
-
+    if (locked || (!initialSetup && !configService.ready())) return;
+    adminSetupRequired=initialSetup;
+    connectionStatus="idle";
     WiFi.mode(WIFI_AP_STA);
 
-    WiFi.softAPConfig(
+    if (!WiFi.softAPConfig(
         apIP,
         apIP,
         IPAddress(255, 255, 255, 0)
-    );
-
-    if (!WiFi.softAP(AP_SSID.c_str(), AP_PASSWORD.c_str())) {
+    ) || !WiFi.softAP(AP_SSID.c_str(), AP_PASSWORD.c_str())) {
+        WiFi.mode(WIFI_STA);
         Serial.println("Access point failed.");
         return;
     }
@@ -1126,7 +1154,7 @@ void startPortal(
         "[PORTAL SECURITY] New setup session initialized."
     );
 
-    dnsServer.start(53, "*", apIP);
+
 
     if (!portalRoutesRegistered) {
 
@@ -1135,6 +1163,7 @@ void startPortal(
         if (!authorizeSetupRequest()) return;
 
         String page = FPSTR(PAGE);
+        page.replace("FerroCave-DNS",initialSetup ? defaultHostname : configService.hostname());
 
         page.replace(
             "__PORTAL_REMAINING__",
@@ -1216,7 +1245,7 @@ Use at least 12 characters. Keep your password safe.
 
         server.sendHeader(
             "Location",
-            "http://192.168.4.1/",
+            "https://192.168.4.1/",
             true
         );
         server.send(302, "text/plain", "");
@@ -1225,7 +1254,14 @@ Use at least 12 characters. Keep your password safe.
     portalRoutesRegistered = true;
     }
 
-    server.begin();
+    if (!server.start() || !dnsServer.start(53,"*",apIP)) {
+        server.stop();
+        resetSetupSecurity();
+        WiFi.softAPdisconnect(true);
+        WiFi.mode(WIFI_STA);
+        Serial.println("Secure portal unavailable.");
+        return;
+    }
 
     portalMode = mode;
     portalStartedAt = millis();
@@ -1252,18 +1288,12 @@ Use at least 12 characters. Keep your password safe.
     );
     Serial.println();
 
-    Serial.println("FerroCave Setup V3.7.4d.3b started!");
+    Serial.println("FerroCave Setup V3.8-dev started!");
     Serial.println("Setup IP: 192.168.4.1");
     Serial.println("Setup SSID: " + AP_SSID);
     #if defined(FERROCAVE_DEV_MODE)
     Serial.println("Setup password: " + AP_PASSWORD);
     #endif
-}
-
-void checkConnection() {
-
-    // Configuration writes disabled in V3.7.4d.3b.
-
 }
 
 bool consumeSetupRequest() {
@@ -1274,7 +1304,7 @@ bool consumeSetupRequest() {
     bool requested = prefs.getBool("forceSetup", false);
 
     if (requested) {
-        prefs.remove("forceSetup");
+        requested=prefs.remove("forceSetup");
     }
 
     prefs.end();
@@ -1301,7 +1331,7 @@ void checkBootButton() {
 
         if (held >= RESET_HOLD_MS && !resetAnnounced) {
             resetAnnounced = true;
-            Serial.println("Factory reset temporarily disabled.");
+            Serial.println("Release for factory reset.");
         }
 
         return;
@@ -1316,10 +1346,14 @@ void checkBootButton() {
 
     if (held >= RESET_HOLD_MS) {
 
-        Serial.println(
-            "[CONFIG] Factory reset temporarily disabled."
-        );
-
+        bool marked=FerroCave::Guard::requestReset();
+        Serial.println(marked ? "Reset requested" : "Reset marker uncertain");
+        scheduleRestart();
+        return;
+    }
+    if (locked || connecting || restartPending) return;
+    if (initialSetup) {
+        if (!portalActive) startPortal();
         return;
     }
 
@@ -1357,6 +1391,7 @@ void closeSetupPortal() {
     dnsServer.stop();
     server.stop();
 
+    if (WiFi.scanComplete()==WIFI_SCAN_RUNNING) esp_wifi_scan_stop();
     WiFi.scanDelete();
     WiFi.softAPdisconnect(true);
     WiFi.mode(WIFI_STA);
@@ -1364,8 +1399,7 @@ void closeSetupPortal() {
     portalActive = false;
     recoveryPortal = false;
 
-    pendingPassword = "";
-    pendingAdminPassword = "";
+    connectionStatus="idle";
 
     Serial.println("[PORTAL] Setup portal closed.");
 }
@@ -1475,6 +1509,7 @@ void checkWiFiRecovery() {
 
         startPortal(PortalMode::Recovery);
         recoveryPortal = portalActive;
+        if (!portalActive) disconnectedAt=now;
     }
 }
 
@@ -1507,7 +1542,7 @@ bool loadAdminPassword() {
 }
 
 
-// V3.7.4d.3b - Login and API security
+// V3.8-dev - Login and API security
 
 const uint8_t MAX_SECURITY_CLIENTS = 16;
 const uint8_t MAX_LOGIN_FAILURES = 5;
@@ -1616,7 +1651,7 @@ bool requireAdmin() {
     unsigned long now = millis();
 
     IPAddress ip =
-        managementServer.client().remoteIP();
+        managementServer.remoteIP();
 
     SecurityClient* client =
         getSecurityClient(ip);
@@ -1666,7 +1701,8 @@ bool requireAdmin() {
 
     client->requests++;
 
-    if (managementServer.authenticate(
+    if (managementServer.header("Authorization").startsWith("Digest ") &&
+        managementServer.authenticate(
             "admin", adminPassword.c_str())) {
 
         client->failures = 0;
@@ -1716,7 +1752,7 @@ bool requireAdmin() {
         }
     }
 
-    managementServer.requestAuthentication(DIGEST_AUTH);
+    managementServer.challenge();
 
     return false;
 }
@@ -1757,7 +1793,7 @@ footer{text-align:center;color:#64748b;font-size:12px;margin-top:24px}
 <body>
 <div class="card">
 <h1>FerroCave</h1>
-<p class="subtitle">Device Management V3.7.4d.3b</p>
+<p class="subtitle">Device Management V3.8-dev</p>
 <div class="grid">
 )HTML";
 
@@ -1770,7 +1806,7 @@ footer{text-align:center;color:#64748b;font-size:12px;margin-top:24px}
     };
 
     tile("Status", "Online");
-    tile("Firmware", "V3.7.4d.3b");
+    tile("Firmware", "V3.8-dev");
     tile("Device ID", deviceID);
     tile("Setup network", AP_SSID);
     tile("Wi-Fi network", WiFi.SSID());
@@ -1798,7 +1834,7 @@ footer{text-align:center;color:#64748b;font-size:12px;margin-top:24px}
     page += "<form method='POST' action='/change-wifi'>";
     page += "<input type='hidden' name='token' value='" + actionToken + "'>";
     page += "<input name='ssid' placeholder='New Wi-Fi SSID' maxlength='32' required>";
-    page += "<input type='password' name='password' placeholder='Wi-Fi password' maxlength='63'>";
+    page += "<input type='password' name='password' placeholder='Wi-Fi password' maxlength='64'>";
     page += "<button>Test and Change Wi-Fi</button></form>";
 
     page += "<hr><h3>Device Name</h3>";
@@ -1831,13 +1867,17 @@ footer{text-align:center;color:#64748b;font-size:12px;margin-top:24px}
 
 bool authorizeAction() {
     if (!requireAdmin()) return false;
+    if (restartPending || migrationPending || connecting || !configService.ready()) {
+        managementServer.send(409,"text/plain","Device busy");
+        return false;
+    }
 
     if (actionToken.isEmpty() ||
         managementServer.arg("token") != actionToken) {
 
         Serial.println(
             "[SECURITY] Invalid action token from " +
-            managementServer.client().remoteIP().toString()
+            managementServer.remoteIP().toString()
         );
         managementServer.send(403, "text/plain", "Invalid request");
         return false;
@@ -1852,9 +1892,48 @@ void scheduleRestart() {
 }
 
 void checkWiFiMigration() {
-
-    // Wi-Fi migration disabled in V3.7.4d.3b.
-
+    using namespace FerroCave;
+    if (!migrationPending || restartPending) return;
+    if (!migrationStarted) {
+        if (millis()-migrationAt<1200) return; // flush the acknowledgement
+        stopManagement();
+        WiFi.setAutoReconnect(false);
+        WiFi.disconnect(false,true);
+        migrationStarted=true;
+        connectStarted=millis();
+        return;
+    }
+    static bool attempted=false;
+    unsigned long elapsed=millis()-connectStarted;
+    if (!attempted && elapsed>=400 && elapsed<25000 && WiFi.status()!=WL_CONNECTED) {
+        attempted=true;
+        WiFi.begin(trial.ssid,trial.wifiPassword);
+    }
+    wifi_config_t actual{};
+    bool joined=attempted && elapsed<25000 && WiFi.status()==WL_CONNECTED &&
+        WiFi.localIP()!=IPAddress(0,0,0,0) && WiFi.SSID()==trial.ssid &&
+        esp_wifi_get_config(WIFI_IF_STA,&actual)==ESP_OK &&
+        !strncmp((char*)actual.sta.password,trial.wifiPassword,64);
+    if (!joined && elapsed<25000) return;
+    attempted=false;
+    migrationStarted=migrationPending=connecting=false;
+    if (joined) {
+        bool saved=initialSetup ? Guard::write(trial) :
+            configService.commit(trial)==CommitResult::Success;
+        connectionStatus=saved ? "connected" : "storage-error";
+        Serial.println(saved ? "Wi-Fi saved and verified." : "Storage uncertain. Reloading.");
+        scheduleRestart();
+        restartAt=millis()+5000;
+    } else {
+        WiFi.disconnect(false,true);
+        connectionStatus="failed";
+        if (!portalActive) scheduleRestart();
+        else if (recoveryPortal) {
+            WiFi.setAutoReconnect(true);
+            WiFi.begin(configService.ssid().c_str(),configService.wifiPassword().c_str());
+        }
+    }
+    memset(&trial,0,sizeof(trial));
 }
 
 void registerManagementRoutes() {
@@ -1899,19 +1978,13 @@ void registerManagementRoutes() {
     });
 
     managementServer.on("/change-wifi", HTTP_POST, []() {
-
         if (!authorizeAction()) return;
-
-        managementServer.sendHeader(
-            "Cache-Control", "no-store"
-        );
-
-        managementServer.send(
-            503,
-            "text/plain",
-            "Configuration changes temporarily disabled."
-        );
-
+        if (!prepareTrial(managementServer,false)) {
+            managementServer.send(400,"text/plain","Invalid Wi-Fi details");
+            return;
+        }
+        managementServer.send(202,"text/plain",
+            "Testing Wi-Fi. Reconnect after restart. Failed trials retain the old network.");
     });
 
     managementServer.on("/change-name", HTTP_POST, []() {
@@ -2051,7 +2124,7 @@ void registerManagementRoutes() {
             200,
             "text/plain",
             "Device name saved. Restarting...\n"
-            "New dashboard: http://" +
+            "New dashboard: https://" +
             requestedHostname + ".local"
         );
 
@@ -2060,35 +2133,37 @@ void registerManagementRoutes() {
     });
 
     managementServer.on("/change-password", HTTP_POST, []() {
-
         if (!authorizeAction()) return;
-
-        managementServer.sendHeader(
-            "Cache-Control", "no-store"
-        );
-
-        managementServer.send(
-            503,
-            "text/plain",
-            "Configuration changes temporarily disabled."
-        );
-
+        using namespace FerroCave;
+        DeviceConfig c{};
+        String pass=managementServer.arg("newpass");
+        if (!adminPassword.equalsConstantTime(managementServer.arg("current")) ||
+            pass==adminPassword || pass!=managementServer.arg("confirm") ||
+            !configService.snapshot(c) ||
+            !ConfigStore::setString(c.adminPassword,sizeof(c.adminPassword),pass) ||
+            !ConfigService::validateFields(c)) {
+            managementServer.send(400,"text/plain","Check current and new passwords.");
+            return;
+        }
+        bool saved=configService.commit(c)==CommitResult::Success;
+        actionToken="";
+        adminPassword="";
+        managementServer.send(saved ? 200 : 500,"text/plain",
+            saved ? "Password changed. Restarting." : "Storage uncertain. Restarting.");
+        scheduleRestart();
     });
 
     managementServer.on("/factory-reset", HTTP_POST, []() {
-
         if (!authorizeAction()) return;
-
-        managementServer.sendHeader(
-            "Cache-Control", "no-store"
-        );
-
-        managementServer.send(
-            503,
-            "text/plain",
-            "Configuration changes temporarily disabled."
-        );
-
+        if (!adminPassword.equalsConstantTime(managementServer.arg("current")) ||
+            managementServer.arg("confirm")!="RESET") {
+            managementServer.send(400,"text/plain","Reset confirmation failed.");
+            return;
+        }
+        bool marked=FerroCave::Guard::requestReset();
+        managementServer.send(marked ? 202 : 500,"text/plain",
+            marked ? "Reset scheduled." : "Reset marker uncertain. Restarting.");
+        scheduleRestart();
     });
 
     managementServer.onNotFound([]() {
@@ -2097,7 +2172,7 @@ void registerManagementRoutes() {
 }
 
 void checkManagement() {
-    if (migrationPending && migrationStarted) {
+    if (restartPending || initialSetup || migrationPending) {
         stopManagement();
         return;
     }
@@ -2115,20 +2190,23 @@ void checkManagement() {
             return;
         }
 
-        const char* headers[] = {"Authorization"};
-        managementServer.collectHeaders(headers, 1);
-
-        managementServer.begin();
+        static unsigned long lastTry=0;
+        if (lastTry && millis()-lastTry<5000) return;
+        lastTry=millis();
+        if (!managementServer.start()) {
+            Serial.println("HTTPS management startup failed. Retrying.");
+            return;
+        }
         managementActive = true;
 
         Serial.println("Device management dashboard started.");
-        Serial.println("http://" + deviceHostname + ".local");
+        Serial.println("https://" + deviceHostname + ".local");
     }
 
     managementServer.handleClient();
 }
 
-// V3.7.4d.3b - Customer-friendly setup credentials
+// V3.8-dev - Customer-friendly setup credentials
 
 const char SETUP_ALPHABET[] =
     "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
@@ -2201,7 +2279,16 @@ bool initializeDeviceIdentity() {
     AP_PASSWORD = identity.getString("setupPass", "");
 
     if (!validSetupPassword(AP_PASSWORD)) {
+        if (identity.isKey("setupPass")) {
+            identity.end();
+            Serial.println("Existing setup identity invalid. Service required.");
+            return false;
+        }
         AP_PASSWORD = generateSetupPassword();
+        if (!validSetupPassword(AP_PASSWORD)) {
+            identity.end();
+            return false;
+        }
 
         size_t written =
             identity.putString("setupPass", AP_PASSWORD);
@@ -2372,7 +2459,7 @@ void runConfigStoreSelfTest() {
     );
 
 
-    // V3.7.4d.3b - Dual-slot tests
+    // V3.8-dev - Dual-slot tests
 
     Preferences prepare;
 
@@ -2546,7 +2633,7 @@ void runConfigStoreSelfTest() {
     );
 
 
-    // V3.7.4d.3b - Storage safety tests
+    // V3.8-dev - Storage safety tests
 
     DeviceConfig safetyRecord{};
 
@@ -2670,40 +2757,47 @@ void runConfigStoreSelfTest() {
 void runConfigServiceSelfTest();
 #endif
 
+bool nvsStartupFailed();
+
+// Clear any credentials persisted by older SDK builds without starting a radio.
+bool resetRadioStorage() {
+    wifi_init_config_t cfg=WIFI_INIT_CONFIG_DEFAULT();
+    if (esp_wifi_init(&cfg)!=ESP_OK) return false;
+    bool cleared=esp_wifi_restore()==ESP_OK;
+    return esp_wifi_deinit()==ESP_OK && cleared;
+}
+
 void setup() {
     Serial.begin(115200);
+    if (nvsStartupFailed()) {
+        Serial.println("NVS initialization failed. Service required.");
+        for (;;) delay(1000);
+    }
 
 #if defined(FERROCAVE_DEV_MODE)
     delay(1000);
     runConfigStoreSelfTest();
     runConfigServiceSelfTest();
 
-    // Legacy migration disabled during live-read testing.
-
 #endif
     pinMode(BOOT_BUTTON_PIN, INPUT_PULLUP);
     delay(2000);
-
-    Serial.println("\nFerroCave Wi-Fi Setup V3.7.4d.3b");
-
-    identityReady = initializeDeviceIdentity();
-
-    if (!identityReady) {
-        Serial.println("Setup AP disabled for safety.");
-    }
-
-    if (!configService.begin()) {
-
-        Serial.println(
-            "[BOOT] Configuration unavailable. Network startup blocked."
-        );
-
-        WiFi.persistent(false);
+    WiFi.persistent(false);
+    Serial.println("FerroCave V3.8-dev");
+    auto state=FerroCave::Guard::recover(resetRadioStorage);
+    if (state==FerroCave::Boot::Locked ||
+        (state==FerroCave::Boot::Ready && !configService.begin())) {
+        Serial.println("Storage locked. Inspect before physical reset.");
         WiFi.mode(WIFI_OFF);
-
         return;
     }
-
+    identityReady=initializeDeviceIdentity();
+    locked=false;
+    initialSetup=state==FerroCave::Boot::Blank;
+    if (initialSetup) {
+        startPortal();
+        return;
+    }
     loadDeviceHostname();
     registerManagementRoutes();
 
@@ -2714,57 +2808,32 @@ void setup() {
 
     if (consumeSetupRequest()) {
         startPortal(PortalMode::Manual);
-    } else if (connectSavedWiFi()) {
-        recoveryEnabled = true;
-    } else {
-        startPortal();
-
-        if (configService.ready()) {
-
-            String ssid = configService.ssid();
-            String password = configService.wifiPassword();
-
-            if (!ssid.isEmpty() && portalActive) {
-                recoveryEnabled = true;
-                recoveryPortal = true;
-                portalMode = PortalMode::Recovery;
-                portalTimeoutMs = RECOVERY_PORTAL_MS;
-
-                WiFi.begin(ssid.c_str(), password.c_str());
-            }
-        }
+        if (portalActive) return;
+    }
+    recoveryEnabled=true;
+    if (!connectSavedWiFi()) {
+        startPortal(PortalMode::Recovery);
+        recoveryPortal=portalActive;
+        WiFi.begin(configService.ssid().c_str(),configService.wifiPassword().c_str());
     }
 }
 
 void loop() {
-
-    if (!configService.ready()) {
-
-        if (restartPending &&
-            (int32_t)(millis() - restartAt) >= 0) {
-
-            ESP.restart();
+    if (restartPending && (int32_t)(millis()-restartAt)>=0) ESP.restart();
+    if (!restartPending) checkBootButton();
+    if (locked) { delay(10); return; }
+    if (!restartPending) {
+        checkWiFiMigration();
+        checkWiFiRecovery();
+        if (!initialSetup && !connecting && !restartPending) {
+            checkMDNS();
+            checkManagement();
         }
-        delay(1000);
-        return;
     }
-    checkBootButton();
-    checkWiFiRecovery();
-    checkMDNS();
-    checkWiFiMigration();
-    checkManagement();
-
+    checkPortalTimeout();
     if (portalActive) {
         dnsServer.processNextRequest();
         server.handleClient();
-        checkConnection();
-        checkPortalTimeout();
     }
-
-    if (restartPending &&
-        (int32_t)(millis() - restartAt) >= 0) {
-        ESP.restart();
-    }
-
     delay(2);
 }

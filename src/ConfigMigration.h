@@ -1,13 +1,7 @@
 #pragma once
-
+#include "ConfigStore.h"
 namespace FerroCave {
-
-class ConfigMigration {
-
-public:
-
-    static bool run();
-
-};
-
+namespace ConfigMigration {
+bool read(DeviceConfig&,bool& blank);
+}
 }
