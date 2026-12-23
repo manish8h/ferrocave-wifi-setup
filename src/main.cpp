@@ -5,7 +5,7 @@
 #include <DNSServer.h>
 #include <Preferences.h>
 #include "ConfigStore.h"
-#include "ConfigMigration.h"
+#include "ConfigService.h"
 #include "ConfigMigration.h"
 #include <ESPmDNS.h>
 
@@ -20,14 +20,15 @@ IPAddress apIP(192, 168, 4, 1);
 WebServer server(80);
 DNSServer dnsServer;
 Preferences prefs;
+FerroCave::ConfigService configService;
 
-// V3.7.4d.1 - Device management
+// V3.7.4d.2 - Device management
 WebServer managementServer(80);
 bool managementActive = false;
 String adminPassword;
 String actionToken;
 
-// V3.7.4d.1 - Advanced management
+// V3.7.4d.2 - Advanced management
 bool migrationPending = false;
 bool migrationStarted = false;
 unsigned long migrationAt = 0;
@@ -56,7 +57,7 @@ unsigned long buttonPressedAt = 0;
 
 bool portalActive = false;
 
-// V3.7.4d.1 - Portal lifecycle management
+// V3.7.4d.2 - Portal lifecycle management
 
 enum class PortalMode {
     Initial,
@@ -76,7 +77,7 @@ unsigned long portalTimeoutMs = INITIAL_PORTAL_MS;
 bool recoveryPortalSuppressed = false;
 bool portalRoutesRegistered = false;
 
-// V3.7.4d.1 - Setup API security
+// V3.7.4d.2 - Setup API security
 
 String setupSessionToken;
 String randomToken();
@@ -247,7 +248,7 @@ Show password
 
 <div id="status">Ready</div>
 
-<footer>FerroCave Technologies | Wi-Fi Setup V3.7.4d.1</footer>
+<footer>FerroCave Technologies | Wi-Fi Setup V3.7.4d.2</footer>
 </div>
 
 <script>
@@ -256,7 +257,7 @@ const ssid = document.getElementById('ssid');
 const statusBox = document.getElementById('status');
 const saveButton = document.getElementById('save');
 
-// V3.7.4d.1 - Setup countdown
+// V3.7.4d.2 - Setup countdown
 
 const sessionTime =
     document.getElementById('sessionTime');
@@ -666,14 +667,13 @@ String sanitizeHostname(String name) {
 }
 
 void loadDeviceHostname() {
+
     deviceHostname = defaultHostname;
 
-    if (prefs.begin("fcwifi", true)) {
+    if (configService.ready()) {
         deviceHostname = sanitizeHostname(
-            prefs.getString("device", defaultHostname)
+            configService.hostname()
         );
-
-        prefs.end();
     }
 
     Serial.println("Device hostname: " + deviceHostname);
@@ -715,12 +715,14 @@ void checkMDNS() {
 }
 
 bool connectSavedWiFi() {
-    prefs.begin("fcwifi", true);
 
-    String ssid = prefs.getString("ssid", "");
-    String password = prefs.getString("password", "");
+    if (!configService.ready()) {
+        Serial.println("Configuration unavailable.");
+        return false;
+    }
 
-    prefs.end();
+    String ssid = configService.ssid();
+    String password = configService.wifiPassword();
 
     if (ssid.isEmpty()) {
         Serial.println("No saved Wi-Fi configuration.");
@@ -975,85 +977,16 @@ void handleScan() {
 }
 
 void handleSave() {
+
     if (!authorizeSetupRequest(true)) return;
 
-    if (millis() - portalStartedAt >= portalTimeoutMs) {
+    server.sendHeader("Cache-Control", "no-store");
 
-        server.send(
-            410,
-            "text/plain",
-            "Setup session expired. Reopen setup using BOOT."
-        );
-
-        return;
-    }
-
-    if (connecting || restartPending) {
-        server.send(409, "text/plain", "Connection in progress");
-        return;
-    }
-
-    pendingSSID = server.arg("ssid");
-    pendingPassword = server.arg("password");
-    pendingDevice = server.arg("device");
-
-    if (pendingSSID.isEmpty() ||
-        pendingSSID.length() > 32 ||
-        pendingPassword.length() > 64 ||
-        pendingDevice.isEmpty() ||
-        pendingDevice.length() > 32) {
-        server.send(400, "text/plain", "Invalid configuration");
-        return;
-    }
-
-    pendingAdminPassword = "";
-
-    if (adminSetupRequired) {
-        String candidate = server.arg("adminPassword");
-        String confirmation = server.arg("adminConfirm");
-
-        if (candidate.length() < 12 ||
-            candidate.length() > 64 ||
-            candidate != confirmation) {
-
-            pendingPassword = "";
-
-            server.send(
-                400, "text/plain",
-                "Invalid administrator password or confirmation"
-            );
-            return;
-        }
-
-        pendingAdminPassword = candidate;
-
-    } else if (server.hasArg("adminPassword") ||
-               server.hasArg("adminConfirm")) {
-
-        pendingPassword = "";
-
-        server.send(
-            403, "text/plain",
-            "Administrator password already configured"
-        );
-        return;
-    }
-
-    server.send(200, "text/plain", "Connecting");
-
-    WiFi.scanDelete();
-    WiFi.disconnect();
-
-    WiFi.begin(
-        pendingSSID.c_str(),
-        pendingPassword.c_str()
+    server.send(
+        503,
+        "text/plain",
+        "Configuration changes temporarily disabled."
     );
-
-    connecting = true;
-    connectStarted = millis();
-    connectionStatus = "connecting";
-
-    Serial.println("Testing Wi-Fi: " + pendingSSID);
 }
 
 unsigned long portalRemainingSeconds() {
@@ -1112,15 +1045,14 @@ void startPortal(
 
     if (portalActive) return;
 
-    if (!prefs.begin("fcwifi", false)) {
+    if (!configService.ready()) {
+
         Serial.println("Configuration storage unavailable.");
         return;
     }
 
     adminSetupRequired =
-        prefs.getString("adminPass", "").isEmpty();
-
-    prefs.end();
+        configService.adminPassword().isEmpty();
 
     WiFi.mode(WIFI_AP_STA);
 
@@ -1283,7 +1215,7 @@ Use at least 12 characters. Keep your password safe.
     );
     Serial.println();
 
-    Serial.println("FerroCave Setup V3.7.4d.1 started!");
+    Serial.println("FerroCave Setup V3.7.4d.2 started!");
     Serial.println("Setup IP: 192.168.4.1");
     Serial.println("Setup SSID: " + AP_SSID);
     #if defined(FERROCAVE_DEV_MODE)
@@ -1292,85 +1224,9 @@ Use at least 12 characters. Keep your password safe.
 }
 
 void checkConnection() {
-    if (!connecting) return;
 
-    if (WiFi.status() == WL_CONNECTED &&
-        WiFi.SSID() == pendingSSID &&
-        WiFi.localIP() != IPAddress(0, 0, 0, 0)) {
-        connecting = false;
+    // Configuration writes disabled in V3.7.4d.2.
 
-        if (!prefs.begin("fcwifi", false)) {
-            pendingPassword = "";
-            pendingAdminPassword = "";
-            connectionStatus = "failed";
-            WiFi.disconnect();
-            return;
-        }
-
-        bool adminSaved = true;
-
-        if (adminSetupRequired) {
-            adminSaved =
-                prefs.getString("adminPass", "").isEmpty() &&
-                !pendingAdminPassword.isEmpty() &&
-                prefs.putString(
-                    "adminPass", pendingAdminPassword
-                ) > 0 &&
-                prefs.getString("adminPass", "") ==
-                    pendingAdminPassword;
-        }
-
-        if (!adminSaved) {
-            prefs.end();
-            pendingAdminPassword = "";
-            pendingPassword = "";
-        pendingAdminPassword = "";
-            connectionStatus = "failed";
-            WiFi.disconnect();
-            return;
-        }
-
-        prefs.putString("ssid", pendingSSID);
-        prefs.putString("password", pendingPassword);
-        prefs.putString("device", pendingDevice);
-
-        bool saved =
-            prefs.getString("ssid", "") == pendingSSID &&
-            prefs.getString("password", "") == pendingPassword &&
-            prefs.getString("device", "") == pendingDevice;
-
-        prefs.end();
-        pendingPassword = "";
-        pendingAdminPassword = "";
-
-        if (!saved) {
-            connectionStatus = "failed";
-            WiFi.disconnect();
-            return;
-        }
-
-        adminSetupRequired = false;
-        connectionStatus = "connected";
-
-        Serial.println("Wi-Fi connected successfully!");
-        Serial.print("IP address: ");
-        Serial.println(WiFi.localIP());
-        Serial.println("Configuration saved to NVS.");
-
-        restartPending = true;
-        restartAt = millis() + 15000;
-
-    } else if (millis() - connectStarted >= 25000) {
-        connecting = false;
-        connectionStatus = "failed";
-
-        WiFi.disconnect();
-        pendingPassword = "";
-        pendingAdminPassword = "";
-
-        Serial.println("Wi-Fi connection failed.");
-        Serial.println("Setup portal remains available.");
-    }
 }
 
 bool consumeSetupRequest() {
@@ -1408,7 +1264,7 @@ void checkBootButton() {
 
         if (held >= RESET_HOLD_MS && !resetAnnounced) {
             resetAnnounced = true;
-            Serial.println("Release to reset Wi-Fi settings.");
+            Serial.println("Factory reset temporarily disabled.");
         }
 
         return;
@@ -1421,20 +1277,24 @@ void checkBootButton() {
 
     if (held < SETUP_HOLD_MS) return;
 
+    if (held >= RESET_HOLD_MS) {
+
+        Serial.println(
+            "[CONFIG] Factory reset temporarily disabled."
+        );
+
+        return;
+    }
+
     if (!prefs.begin("fcwifi", false)) {
         Serial.println("Unable to open configuration storage.");
         return;
     }
 
-    bool success;
+    bool success =
+        prefs.putBool("forceSetup", true) > 0;
 
-    if (held >= RESET_HOLD_MS) {
-        success = prefs.clear();
-        Serial.println("Resetting provisioning settings.");
-    } else {
-        success = prefs.putBool("forceSetup", true) > 0;
-        Serial.println("Requesting Wi-Fi setup mode.");
-    }
+    Serial.println("Requesting Wi-Fi setup mode.");
 
     prefs.end();
 
@@ -1593,13 +1453,12 @@ String randomToken() {
 }
 
 bool loadAdminPassword() {
-    if (!prefs.begin("fcwifi", true)) {
+
+    if (!configService.ready()) {
         return false;
     }
 
-    adminPassword = prefs.getString("adminPass", "");
-
-    prefs.end();
+    adminPassword = configService.adminPassword();
 
     if (adminPassword.isEmpty()) {
         return false;
@@ -1611,7 +1470,7 @@ bool loadAdminPassword() {
 }
 
 
-// V3.7.4d.1 - Login and API security
+// V3.7.4d.2 - Login and API security
 
 const uint8_t MAX_SECURITY_CLIENTS = 16;
 const uint8_t MAX_LOGIN_FAILURES = 5;
@@ -1861,7 +1720,7 @@ footer{text-align:center;color:#64748b;font-size:12px;margin-top:24px}
 <body>
 <div class="card">
 <h1>FerroCave</h1>
-<p class="subtitle">Device Management V3.7.4d.1</p>
+<p class="subtitle">Device Management V3.7.4d.2</p>
 <div class="grid">
 )HTML";
 
@@ -1874,7 +1733,7 @@ footer{text-align:center;color:#64748b;font-size:12px;margin-top:24px}
     };
 
     tile("Status", "Online");
-    tile("Firmware", "V3.7.4d.1");
+    tile("Firmware", "V3.7.4d.2");
     tile("Device ID", deviceID);
     tile("Setup network", AP_SSID);
     tile("Wi-Fi network", WiFi.SSID());
@@ -1956,69 +1815,9 @@ void scheduleRestart() {
 }
 
 void checkWiFiMigration() {
-    if (!migrationPending) return;
 
-    if (!migrationStarted) {
-        if (millis() - migrationAt < 1500) return;
+    // Wi-Fi migration disabled in V3.7.4d.2.
 
-        migrationStarted = true;
-        migrationAt = millis();
-
-        Serial.println("Testing new Wi-Fi: " + migrationSSID);
-
-        stopManagement();
-        WiFi.setAutoReconnect(false);
-        WiFi.disconnect();
-        WiFi.begin(migrationSSID.c_str(),
-                   migrationPassword.c_str());
-
-        return;
-    }
-
-    if (WiFi.status() == WL_CONNECTED &&
-        WiFi.SSID() == migrationSSID &&
-        WiFi.localIP() != IPAddress(0, 0, 0, 0)) {
-
-        bool saved = false;
-
-        if (prefs.begin("fcwifi", false)) {
-            String oldSSID = prefs.getString("ssid", "");
-            String oldPass = prefs.getString("password", "");
-
-            prefs.putString("ssid", migrationSSID);
-            prefs.putString("password", migrationPassword);
-
-            saved =
-                prefs.getString("ssid", "") == migrationSSID &&
-                prefs.getString("password", "") == migrationPassword;
-
-            if (!saved) {
-                prefs.putString("ssid", oldSSID);
-                prefs.putString("password", oldPass);
-            }
-
-            prefs.end();
-        }
-
-        if (saved) {
-            Serial.println("New Wi-Fi verified and saved.");
-            Serial.print("New IP: ");
-            Serial.println(WiFi.localIP());
-        } else {
-            Serial.println("Storage error. Restoring previous network.");
-        }
-
-        migrationPassword = "";
-        ESP.restart();
-    }
-
-    if (millis() - migrationAt >= 25000) {
-        Serial.println("New Wi-Fi failed.");
-        Serial.println("Rolling back to previous Wi-Fi.");
-
-        migrationPassword = "";
-        ESP.restart();
-    }
 }
 
 void registerManagementRoutes() {
@@ -2063,137 +1862,67 @@ void registerManagementRoutes() {
     });
 
     managementServer.on("/change-wifi", HTTP_POST, []() {
+
         if (!authorizeAction()) return;
 
-        if (migrationPending || restartPending) {
-            managementServer.send(409, "text/plain", "Device busy");
-            return;
-        }
+        managementServer.sendHeader(
+            "Cache-Control", "no-store"
+        );
 
-        String ssid = managementServer.arg("ssid");
-        String password = managementServer.arg("password");
+        managementServer.send(
+            503,
+            "text/plain",
+            "Configuration changes temporarily disabled."
+        );
 
-        if (ssid.isEmpty() || ssid.length() > 32 ||
-            password.length() > 63 ||
-            (!password.isEmpty() && password.length() < 8)) {
-            managementServer.send(400, "text/plain", "Invalid Wi-Fi settings");
-            return;
-        }
-
-        migrationSSID = ssid;
-        migrationPassword = password;
-        migrationPending = true;
-        migrationStarted = false;
-        migrationAt = millis();
-
-        managementServer.send(200, "text/plain",
-            "Testing new Wi-Fi. If connection fails, previous settings will be restored.");
     });
 
     managementServer.on("/change-name", HTTP_POST, []() {
+
         if (!authorizeAction()) return;
 
-        if (migrationPending || restartPending) {
-            managementServer.send(409, "text/plain", "Device busy");
-            return;
-        }
+        managementServer.sendHeader(
+            "Cache-Control", "no-store"
+        );
 
-        String name = sanitizeHostname(managementServer.arg("device"));
+        managementServer.send(
+            503,
+            "text/plain",
+            "Configuration changes temporarily disabled."
+        );
 
-        if (!prefs.begin("fcwifi", false)) {
-            managementServer.send(500, "text/plain", "Storage error");
-            return;
-        }
-
-        bool saved = prefs.putString("device", name) > 0;
-        prefs.end();
-
-        if (!saved) {
-            managementServer.send(500, "text/plain", "Storage error");
-            return;
-        }
-
-        managementServer.send(200, "text/plain",
-            "Restarting. New address: http://" + name + ".local");
-
-        scheduleRestart();
     });
 
     managementServer.on("/change-password", HTTP_POST, []() {
+
         if (!authorizeAction()) return;
 
-        if (migrationPending || restartPending) {
-            managementServer.send(409, "text/plain", "Device busy");
-            return;
-        }
+        managementServer.sendHeader(
+            "Cache-Control", "no-store"
+        );
 
-        String current = managementServer.arg("current");
-        String next = managementServer.arg("newpass");
+        managementServer.send(
+            503,
+            "text/plain",
+            "Configuration changes temporarily disabled."
+        );
 
-        if (current != adminPassword) {
-            managementServer.send(403, "text/plain", "Incorrect current password");
-            return;
-        }
-
-        if (next.length() < 12 || next.length() > 64 ||
-            next != managementServer.arg("confirm")) {
-            managementServer.send(400, "text/plain", "Invalid password or confirmation");
-            return;
-        }
-
-        if (!prefs.begin("fcwifi", false)) {
-            managementServer.send(500, "text/plain", "Storage error");
-            return;
-        }
-
-        bool saved = prefs.putString("adminPass", next) > 0;
-        prefs.end();
-
-        if (!saved) {
-            managementServer.send(500, "text/plain", "Storage error");
-            return;
-        }
-
-        adminPassword = next;
-        actionToken = randomToken();
-
-        managementServer.send(200, "text/plain",
-            "Password changed. Restarting device.");
-
-        scheduleRestart();
     });
 
     managementServer.on("/factory-reset", HTTP_POST, []() {
+
         if (!authorizeAction()) return;
 
-        if (migrationPending || restartPending) {
-            managementServer.send(409, "text/plain", "Device busy");
-            return;
-        }
+        managementServer.sendHeader(
+            "Cache-Control", "no-store"
+        );
 
-        if (managementServer.arg("current") != adminPassword ||
-            managementServer.arg("confirm") != "RESET") {
-            managementServer.send(403, "text/plain", "Reset confirmation failed");
-            return;
-        }
+        managementServer.send(
+            503,
+            "text/plain",
+            "Configuration changes temporarily disabled."
+        );
 
-        if (!prefs.begin("fcwifi", false)) {
-            managementServer.send(500, "text/plain", "Storage error");
-            return;
-        }
-
-        bool cleared = prefs.clear();
-        prefs.end();
-
-        if (!cleared) {
-            managementServer.send(500, "text/plain", "Reset failed");
-            return;
-        }
-
-        managementServer.send(200, "text/plain",
-            "Factory reset complete. Connect to " + AP_SSID);
-
-        scheduleRestart();
     });
 
     managementServer.onNotFound([]() {
@@ -2233,7 +1962,7 @@ void checkManagement() {
     managementServer.handleClient();
 }
 
-// V3.7.4d.1 - Customer-friendly setup credentials
+// V3.7.4d.2 - Customer-friendly setup credentials
 
 const char SETUP_ALPHABET[] =
     "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
@@ -2477,7 +2206,7 @@ void runConfigStoreSelfTest() {
     );
 
 
-    // V3.7.4d.1 - Dual-slot tests
+    // V3.7.4d.2 - Dual-slot tests
 
     Preferences prepare;
 
@@ -2651,7 +2380,7 @@ void runConfigStoreSelfTest() {
     );
 
 
-    // V3.7.4d.1 - Storage safety tests
+    // V3.7.4d.2 - Storage safety tests
 
     DeviceConfig safetyRecord{};
 
@@ -2778,18 +2507,30 @@ void setup() {
     delay(1000);
     runConfigStoreSelfTest();
 
-    FerroCave::ConfigMigration::run();
+    // Legacy migration disabled during live-read testing.
 
 #endif
     pinMode(BOOT_BUTTON_PIN, INPUT_PULLUP);
     delay(2000);
 
-    Serial.println("\nFerroCave Wi-Fi Setup V3.7.4d.1");
+    Serial.println("\nFerroCave Wi-Fi Setup V3.7.4d.2");
 
     identityReady = initializeDeviceIdentity();
 
     if (!identityReady) {
         Serial.println("Setup AP disabled for safety.");
+    }
+
+    if (!configService.begin()) {
+
+        Serial.println(
+            "[BOOT] Configuration unavailable. Network startup blocked."
+        );
+
+        WiFi.persistent(false);
+        WiFi.mode(WIFI_OFF);
+
+        return;
     }
 
     loadDeviceHostname();
@@ -2807,10 +2548,10 @@ void setup() {
     } else {
         startPortal();
 
-        if (prefs.begin("fcwifi", true)) {
-            String ssid = prefs.getString("ssid", "");
-            String password = prefs.getString("password", "");
-            prefs.end();
+        if (configService.ready()) {
+
+            String ssid = configService.ssid();
+            String password = configService.wifiPassword();
 
             if (!ssid.isEmpty() && portalActive) {
                 recoveryEnabled = true;
@@ -2825,6 +2566,11 @@ void setup() {
 }
 
 void loop() {
+
+    if (!configService.ready()) {
+        delay(1000);
+        return;
+    }
     checkBootButton();
     checkWiFiRecovery();
     checkMDNS();
