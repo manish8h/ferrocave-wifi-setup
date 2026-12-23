@@ -26,13 +26,13 @@ DNSServer dnsServer;
 Preferences prefs;
 FerroCave::ConfigService configService;
 
-// V3.8-dev - Device management
+// V3.8.1-dev - Device management
 SecureServer managementServer;
 bool managementActive = false;
 String adminPassword;
 String actionToken;
 
-// V3.8-dev - Advanced management
+// V3.8.1-dev - Advanced management
 bool migrationPending = false;
 bool migrationStarted = false;
 unsigned long migrationAt = 0;
@@ -61,7 +61,7 @@ unsigned long buttonPressedAt = 0;
 
 bool portalActive = false;
 
-// V3.8-dev - Portal lifecycle management
+// V3.8.1-dev - Portal lifecycle management
 
 enum class PortalMode {
     Initial,
@@ -81,7 +81,7 @@ unsigned long portalTimeoutMs = INITIAL_PORTAL_MS;
 bool recoveryPortalSuppressed = false;
 bool portalRoutesRegistered = false;
 
-// V3.8-dev - Setup API security
+// V3.8.1-dev - Setup API security
 
 String setupSessionToken;
 String randomToken();
@@ -249,7 +249,7 @@ Show password
 
 <div id="status">Ready</div>
 
-<footer>FerroCave Technologies | Wi-Fi Setup V3.8-dev</footer>
+<footer>FerroCave Technologies | Wi-Fi Setup V3.8.1-dev</footer>
 </div>
 
 <script>
@@ -258,7 +258,7 @@ const ssid = document.getElementById('ssid');
 const statusBox = document.getElementById('status');
 const saveButton = document.getElementById('save');
 
-// V3.8-dev - Setup countdown
+// V3.8.1-dev - Setup countdown
 
 const sessionTime =
     document.getElementById('sessionTime');
@@ -639,7 +639,7 @@ String jsonEscape(const String& value) {
     return result;
 }
 
-// V3.8-dev - Strict hostname validation.
+// V3.8.1-dev - Strict hostname validation.
 
 bool normalizeRequestedHostname(
     String input,
@@ -1302,7 +1302,7 @@ Use at least 12 characters. Keep your password safe.
     );
     Serial.println();
 
-    Serial.println("FerroCave Setup V3.8-dev started!");
+    Serial.println("FerroCave Setup V3.8.1-dev started!");
     Serial.println("Setup IP: 192.168.4.1");
     Serial.println("Setup SSID: " + AP_SSID);
     #if defined(FERROCAVE_DEV_MODE)
@@ -1556,7 +1556,7 @@ bool loadAdminPassword() {
 }
 
 
-// V3.8-dev - Login and API security
+// V3.8.1-dev - Login and API security
 
 const uint8_t MAX_SECURITY_CLIENTS = 16;
 const uint8_t MAX_LOGIN_FAILURES = 5;
@@ -1807,7 +1807,7 @@ footer{text-align:center;color:#64748b;font-size:12px;margin-top:24px}
 <body>
 <div class="card">
 <h1>FerroCave</h1>
-<p class="subtitle">Device Management V3.8-dev</p>
+<p class="subtitle">Device Management V3.8.1-dev</p>
 <div class="grid">
 )HTML";
 
@@ -1820,13 +1820,15 @@ footer{text-align:center;color:#64748b;font-size:12px;margin-top:24px}
     };
 
     tile("Status", "Online");
-    tile("Firmware", "V3.8-dev");
+    tile("Firmware", "V3.8.1-dev");
     tile("Device ID", deviceID);
     tile("Setup network", AP_SSID);
     tile("Wi-Fi network", WiFi.SSID());
     tile("IP address", WiFi.localIP().toString());
     tile("Signal strength", String(WiFi.RSSI()) + " dBm");
     tile("Free heap", String(ESP.getFreeHeap() / 1024) + " KB");
+    tile("Minimum free heap", String(ESP.getMinFreeHeap() / 1024) + " KB");
+    tile("Largest free block", String(ESP.getMaxAllocHeap() / 1024) + " KB");
     tile("Hostname", deviceHostname + ".local");
     tile("MAC address", WiFi.macAddress());
     tile("Chip model", String(ESP.getChipModel()));
@@ -2220,7 +2222,7 @@ void checkManagement() {
     managementServer.handleClient();
 }
 
-// V3.8-dev - Customer-friendly setup credentials
+// V3.8.1-dev - Customer-friendly setup credentials
 
 const char SETUP_ALPHABET[] =
     "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
@@ -2473,7 +2475,7 @@ void runConfigStoreSelfTest() {
     );
 
 
-    // V3.8-dev - Dual-slot tests
+    // V3.8.1-dev - Dual-slot tests
 
     Preferences prepare;
 
@@ -2647,7 +2649,7 @@ void runConfigStoreSelfTest() {
     );
 
 
-    // V3.8-dev - Storage safety tests
+    // V3.8.1-dev - Storage safety tests
 
     DeviceConfig safetyRecord{};
 
@@ -2797,7 +2799,7 @@ void setup() {
     pinMode(BOOT_BUTTON_PIN, INPUT_PULLUP);
     delay(2000);
     WiFi.persistent(false);
-    Serial.println("FerroCave V3.8-dev");
+    Serial.println("FerroCave V3.8.1-dev");
     auto state=FerroCave::Guard::recover(resetRadioStorage);
     if (state==FerroCave::Boot::Locked ||
         (state==FerroCave::Boot::Ready && !configService.begin())) {
